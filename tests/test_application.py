@@ -1,7 +1,8 @@
+from contextlib import redirect_stdout
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 import smtplib
 import tempfile
@@ -9,19 +10,20 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from fines import __main__ as cli
 from fines import mail, state
 from fines.checker import check_document
 from fines.docx import read_docx
 from fines.settings import ImapSettings, Settings, SmtpSettings
 
 
-def document(variable, fixed="фиксированная часть", yellow=False):
+def document(variable, fixed="фиксированная часть", yellow=False, table=""):
     xml = f"""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
     <w:body><w:p>
     <w:r><w:t>Банк </w:t></w:r>
     <w:r>{'<w:rPr><w:highlight w:val="yellow"/></w:rPr>' if yellow else ''}<w:t>{variable}</w:t></w:r>
     <w:r><w:t>, {fixed}.</w:t></w:r>
-    </w:p></w:body></w:document>"""
+    </w:p>{table}</w:body></w:document>"""
     types = """<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
     <Override PartName="/word/document.xml"
     ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
@@ -33,11 +35,29 @@ def document(variable, fixed="фиксированная часть", yellow=Fal
     return buffer.getvalue()
 
 
+def table_document(data_rows, *, masked=False, columns=("Платежная система", "Сумма штрафа, руб."), merges=None):
+    merges = merges or {}
+
+    def row(number, values, variable_cells=False):
+        highlight = '<w:rPr><w:highlight w:val="yellow"/></w:rPr>'
+        cells = []
+        for column, value in enumerate(values, 1):
+            merge = merges.get((number, column))
+            properties = "" if merge is None else f'<w:tcPr><w:vMerge w:val="{merge}"/></w:tcPr>'
+            mark = highlight if variable_cells and column > 1 else ""
+            cells.append(f"<w:tc>{properties}<w:p><w:r>{mark}<w:t>{value}</w:t></w:r></w:p></w:tc>")
+        return "<w:tr>" + "".join(cells) + "</w:tr>"
+
+    body = row(1, columns) + "".join(row(number, values, masked) for number, values in enumerate(data_rows, 2))
+    return document("Банк", yellow=True, table=f"<w:tbl>{body}</w:tbl>")
+
+
 def wire(attachment):
     message = EmailMessage(policy=policy.SMTP)
     message["From"] = "origin@example.net"
     message["To"] = "fines@example.net"
     message["Subject"] = "Уведомление"
+    message["Date"] = "Mon, 30 Nov 2026 12:00:00 +0300"
     message.set_content("Во вложении документ.")
     message.add_attachment(attachment, maintype="application", subtype="octet-stream", filename="test.docx")
     return message.as_bytes()
@@ -90,6 +110,96 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn("исправленная часть", changed.reason)
         self.assertFalse(check_document(document(""), self.references).ok)
         self.assertFalse(check_document(b"not a Word file", self.references).ok)
+
+    def test_payment_tables_allow_one_or_two_valid_data_rows(self):
+        cases = (
+            (("Платежная система", "Сумма штрафа, руб."), ("Мир", "1000"), ("Мир", "2500")),
+            (("Платежная система", "Расчетный период", "Сумма МБВ, руб."),
+             ("Мир", "Январь", "1000"), ("Мир", "Февраль", "2500")),
+        )
+        for columns, first, second in cases:
+            for reference_rows in ((first,), (first, second)):
+                with self.subTest(columns=columns, count=len(reference_rows)):
+                    reference = read_docx(table_document(reference_rows, masked=True, columns=columns), masks=True)
+                    templates = {"mir-mcc": reference}
+                    for acceptable in ((first,), (first, second)):
+                        self.assertTrue(check_document(table_document(acceptable, columns=columns), templates).ok)
+                    for invalid in ((), (first, second, second), (first, ("Другая", *second[1:]))):
+                        self.assertFalse(check_document(table_document(invalid, columns=columns), templates).ok)
+
+    def test_other_tables_keep_their_row_count(self):
+        columns = ("Поле", "Значение")
+        rows = (("Реквизит", "А"),)
+        reference = read_docx(table_document(rows, masked=True, columns=columns), masks=True)
+        candidate = table_document(rows + (("Реквизит", "Б"),), columns=columns)
+        self.assertFalse(check_document(candidate, {"opkc-mcc": reference}).ok)
+
+    def test_isolated_word_merge_starts_are_equivalent_to_unmerged_cells(self):
+        rows = (("Мир", "1000"), ("Мир", "1500"))
+        reference = read_docx(table_document(rows[:1], masked=True), masks=True)
+        marker = {(3, 1): "restart"}
+        actual = table_document(rows, merges=marker)
+        self.assertTrue(check_document(actual, {"opkc-mcc": reference}).ok)
+
+        marked_reference = read_docx(table_document(rows, masked=True, merges=marker), masks=True)
+        self.assertTrue(check_document(table_document(rows[:1]), {"opkc-mcc": marked_reference}).ok)
+
+    def test_real_word_merge_remains_part_of_the_table_structure(self):
+        rows = (("Мир", "1000"), ("", "1500"))
+        real_merge = {(2, 1): "restart", (3, 1): "continue"}
+        reference = read_docx(table_document(rows, masked=True), masks=True)
+        actual = table_document(rows, merges=real_merge)
+        self.assertFalse(check_document(actual, {"opkc-mcc": reference}).ok)
+
+        merged_reference = read_docx(table_document(rows, masked=True, merges=real_merge), masks=True)
+        actual_with_isolated_marker = table_document(rows, merges={**real_merge, (2, 2): "restart"})
+        self.assertTrue(check_document(actual_with_isolated_marker, {"opkc-mcc": merged_reference}).ok)
+
+    def test_check_uses_the_chosen_docx(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Документ Word.docx"
+            path.write_bytes(document("Новое название"))
+            with (patch.object(cli, "choose_file", return_value=path) as chooser,
+                  patch.object(cli, "load_references", return_value=self.references),
+                  redirect_stdout(StringIO()) as output):
+                self.assertEqual(cli.main(["check"]), 0)
+            self.assertEqual(chooser.call_args.kwargs["filetype"], ("Документы Word", "*.docx"))
+            self.assertIn("СООТВЕТСТВУЕТ", output.getvalue())
+
+    def test_check_cancel_does_not_load_references(self):
+        with (patch.object(cli, "choose_file", return_value=None),
+              patch.object(cli, "load_references", side_effect=AssertionError("Unexpected reference read")),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(cli.main(["check"]), 0)
+        self.assertIn("Выбор документа отменён", output.getvalue())
+
+    def test_check_mail_uses_chosen_eml_and_previews_both_outcomes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Входящее письмо.eml"
+            path.write_bytes(wire(document("Новое название")))
+            with (patch.object(cli, "choose_file", return_value=path) as chooser,
+                  patch.object(cli, "load_references", return_value=self.references),
+                  patch.object(cli, "cycle", side_effect=AssertionError("Unexpected mail access")),
+                  redirect_stdout(StringIO()) as successful):
+                self.assertEqual(cli.main(["check-mail"]), 0)
+            self.assertEqual(chooser.call_args.kwargs["filetype"], ("Письма EML", "*.eml"))
+            for snippet in ("[ПРОВЕРЕНО] Уведомление", "origin@example.net", "30 Nov 2026", "test.docx"):
+                self.assertIn(snippet, successful.getvalue())
+
+            path.write_bytes(wire(document("Новое название", "исправленная часть")))
+            with (patch.object(cli, "choose_file", side_effect=AssertionError("Unexpected dialog")),
+                  patch.object(cli, "load_references", return_value=self.references),
+                  redirect_stdout(StringIO()) as review):
+                self.assertEqual(cli.main(["check-mail", str(path)]), 1)
+            self.assertIn("[ПРОВЕРИТЬ] Уведомление", review.getvalue())
+            self.assertIn("исправленная часть", review.getvalue())
+
+    def test_check_mail_cancel_does_not_load_references(self):
+        with (patch.object(cli, "choose_file", return_value=None),
+              patch.object(cli, "load_references", side_effect=AssertionError("Unexpected reference read")),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(cli.main(["check-mail"]), 0)
+        self.assertIn("Выбор письма отменён", output.getvalue())
 
     def test_both_results_loop_filter_and_retry(self):
         good = wire(document("Новое название"))

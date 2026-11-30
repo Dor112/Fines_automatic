@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import suppress
+from dataclasses import dataclass
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -21,6 +22,15 @@ LOG = logging.getLogger(__name__)
 MARK = "FinesNeedsReview"
 LOOP_HEADER = "X-Fines-Automation"
 DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+@dataclass(frozen=True)
+class MailInspection:
+    subject: str
+    sender: str
+    date: str
+    docx_names: tuple[str, ...]
+    result: Result | None
 
 
 def imap_quote(value):
@@ -66,36 +76,52 @@ def docx_attachments(message):
             yield part
 
 
-def inspect_message(raw, sender, templates):
+def check_attachment(attachments, templates):
+    if not attachments:
+        return Result(False, None, "В письме нет вложения DOCX.")
+    if len(attachments) != 1:
+        return Result(False, None, "В письме несколько вложений DOCX.")
+    attachment = attachments[0]
+    data = attachment.get_payload(decode=True)
+    if not data or attachment.defects:
+        return Result(False, None, "Вложение DOCX пустое или повреждено при передаче.")
+    return check_document(data, templates)
+
+
+def inspect_message(raw, templates, *, own_sender=None):
+    """Parse MIME and run the same attachment check for IMAP and local files."""
     subject = "Письмо без темы"
+    sender = date = ""
+    names = ()
+    invalid = Result(False, None, "Не удалось разобрать структуру MIME письма.")
     try:
         message = BytesParser(policy=policy.default).parsebytes(raw)
         subject = subject_of(message)
-        original_sender = parseaddr(str(message.get("From", "")))[1]
-        if (str(message.get(LOOP_HEADER, "")) == "1"
-                and original_sender.casefold() == sender.casefold()):
-            return subject, None
-        if message.defects:
-            return subject, Result(False, None, "Не удалось разобрать структуру MIME письма.")
-        attachments = list(docx_attachments(message))
-        if not attachments:
-            return subject, Result(False, None, "В письме нет вложения DOCX.")
-        if len(attachments) != 1:
-            return subject, Result(False, None, "В письме несколько вложений DOCX.")
-        attachment = attachments[0]
-        data = attachment.get_payload(decode=True)
-        if not data or attachment.defects:
-            return subject, Result(False, None, "Вложение DOCX пустое или повреждено при передаче.")
+        sender = str(message.get("From", ""))
+        date = next((value for key, value in message.raw_items() if key.lower() == "date"), "")
+        if (own_sender and str(message.get(LOOP_HEADER, "")) == "1"
+                and parseaddr(sender)[1].casefold() == own_sender.casefold()):
+            result = None
+        elif message.defects:
+            result = invalid
+        else:
+            attachments = list(docx_attachments(message))
+            names = tuple(part.get_filename() or "Без имени" for part in attachments)
+            result = check_attachment(attachments, templates)
     except (ValueError, TypeError, AttributeError, IndexError, RecursionError):
-        return subject, Result(False, None, "Не удалось разобрать структуру MIME письма.")
-    return subject, check_document(data, templates)
+        result = invalid
+    return MailInspection(subject, sender, date, names, result)
+
+
+def notification_subject(subject, result):
+    return f"{'[ПРОВЕРЕНО]' if result.ok else '[ПРОВЕРИТЬ]'} {subject}"
 
 
 def notice(settings, mailbox, validity, uid, subject, result, original):
     message = EmailMessage(policy=policy.SMTP)
     message["From"] = settings.sender
     message["To"] = settings.recipient
-    message["Subject"] = f"{'[ПРОВЕРЕНО]' if result.ok else '[ПРОВЕРИТЬ]'} {subject}"
+    message["Subject"] = notification_subject(subject, result)
     message["Date"] = formatdate(localtime=False)
     identifier = sha256(json.dumps([mailbox, validity, uid]).encode()).hexdigest()[:40]
     message["Message-ID"] = f"<fines-{identifier}@{settings.sender.rsplit('@', 1)[1]}>"
@@ -179,7 +205,8 @@ def scan(client, db, settings, templates):
             result = Result(False, None, "Лимит размера входящего письма превышен.")
             raw = None
         else:
-            subject, result = inspect_message(raw, smtp.sender, templates)
+            inspected = inspect_message(raw, templates, own_sender=smtp.sender)
+            subject, result = inspected.subject, inspected.result
         if result is None:
             state.record(db, mailbox, validity, uid, "ignored")
             continue

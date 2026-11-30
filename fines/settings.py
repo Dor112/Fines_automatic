@@ -8,6 +8,8 @@ import os
 import re
 import tomllib
 
+DEFAULT_MAX_MAIL_BYTES = 15 * 1024 * 1024
+
 
 @dataclass(frozen=True)
 class ImapSettings:
@@ -111,5 +113,5 @@ def load(path):
         path.parent / word(service, "templates", "templates.json"),
         number(service, "poll_seconds", 60, 1, 86400),
         number(service, "timeout_seconds", 30, 1, 300),
-        number(service, "max_mail_bytes", 15 * 1024 * 1024, 1024, 50 * 1024 * 1024),
+        number(service, "max_mail_bytes", DEFAULT_MAX_MAIL_BYTES, 1024, 50 * 1024 * 1024),
     )

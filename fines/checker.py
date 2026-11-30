@@ -13,6 +13,11 @@ KINDS = {
     "mir-mcc": "ПС «Мир» · неверный МСС",
 }
 
+REPEATABLE_TABLE_HEADERS = {
+    (("Платежная система",), ("Расчетный период",), ("Сумма МБВ, руб.",)),
+    (("Платежная система",), ("Сумма штрафа, руб.",)),
+}
+
 
 @dataclass(frozen=True)
 class Result:
@@ -109,6 +114,91 @@ def describe(entry):
     return excerpt(content) if content else entry.kind
 
 
+def normalize_vertical_merges(entries):
+    """Ignore a merge start whose grid span has no continuation in the next row."""
+    columns = {}
+    starts = []
+    continuations = set()
+    for index, entry in enumerate(entries):
+        if entry.kind != "ячейка":
+            continue
+        span, _, merges = entry.value.partition(":")
+        vertical, _, horizontal = merges.partition("/")
+        try:
+            table, row, _ = entry.place.rsplit(" / ", 2)
+            width = int(span)
+            row_number = int(row.removeprefix("строка "))
+        except ValueError:
+            return entries
+        if width < 1:
+            return entries
+        key = (table, row_number)
+        column = columns.get(key, 0)
+        columns[key] = column + width
+        if vertical == "restart":
+            starts.append((index, (table, row_number + 1, column, width), f"{span}:/{horizontal}"))
+        elif vertical == "continue":
+            continuations.add((table, row_number, column, width))
+
+    standalone = {index: value for index, next_cell, value in starts if next_cell not in continuations}
+    if not standalone:
+        return entries
+    updated = list(entries)
+    for index, value in standalone.items():
+        entry = entries[index]
+        updated[index] = Entry(entry.place, entry.kind, value)
+    return updated
+
+
+def row_positions(entries):
+    positions = {}
+    for index, entry in enumerate(entries):
+        if entry.kind == "строка":
+            table = entry.place.rsplit(" / ", 1)[0]
+            if table.count(" / ") == 1:
+                positions.setdefault(table, []).append(index)
+    return positions
+
+
+def row_end(entries, start):
+    prefix = entries[start].place + " / "
+    return next(
+        (index for index in range(start + 1, len(entries)) if not entries[index].place.startswith(prefix)),
+        len(entries),
+    )
+
+
+def align_repeated_rows(reference, actual_rows):
+    """Use the template's row mask for each data row in the two supported tables."""
+    edits = []
+    for table, rows in row_positions(reference).items():
+        received = len(actual_rows.get(table, ()))
+        if received not in (2, 3) or len(rows) not in (2, 3) or received == len(rows):
+            continue
+        header = tuple(e.value for e in reference[rows[0]:rows[1]] if e.kind == "текст")
+        if header not in REPEATABLE_TABLE_HEADERS:
+            continue
+
+        first_end = row_end(reference, rows[1])
+        first_place = reference[rows[1]].place
+        second_place = table + " / строка 3"
+        repeated = [
+            Entry(second_place + e.place[len(first_place):], e.kind, e.value)
+            for e in reference[rows[1]:first_end]
+        ]
+        if len(rows) == 2:
+            edits.append((first_end, first_end, repeated))
+        else:
+            second_end = row_end(reference, rows[2])
+            if reference[rows[2]:second_end] == repeated:
+                edits.append((rows[2], second_end, []))
+
+    aligned = list(reference)
+    for start, end, replacement in sorted(edits, key=lambda edit: edit[0], reverse=True):
+        aligned[start:end] = replacement
+    return aligned
+
+
 def difference(expected, actual):
     for reference, received in zip(expected, actual):
         if (reference.place, reference.kind) != (received.place, received.kind):
@@ -143,11 +233,15 @@ def fixed_text(entries):
 
 def check_document(data, templates):
     try:
-        actual = read_docx(data)
+        actual = normalize_vertical_merges(read_docx(data))
     except DocxError as exc:
         return Result(False, None, str(exc))
 
-    differences = {name: difference(reference, actual) for name, reference in templates.items()}
+    actual_rows = row_positions(actual)
+    differences = {
+        name: difference(align_repeated_rows(normalize_vertical_merges(reference), actual_rows), actual)
+        for name, reference in templates.items()
+    }
     matches = [name for name, reason in differences.items() if not reason]
     if len(matches) == 1:
         return Result(True, KINDS[matches[0]], "Постоянный текст и структура совпадают с эталоном.")
