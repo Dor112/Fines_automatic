@@ -1,0 +1,115 @@
+"""Runtime configuration. Mail credentials come from environment variables."""
+
+from dataclasses import dataclass
+from email.errors import HeaderParseError
+from email.headerregistry import Address
+from pathlib import Path
+import os
+import re
+import tomllib
+
+
+@dataclass(frozen=True)
+class ImapSettings:
+    host: str
+    port: int
+    username: str
+    password: str
+    folder: str
+
+
+@dataclass(frozen=True)
+class SmtpSettings:
+    host: str
+    port: int
+    tls: str
+    username: str
+    password: str
+    sender: str
+    recipient: str
+
+
+@dataclass(frozen=True)
+class Settings:
+    imap: ImapSettings
+    smtp: SmtpSettings
+    database: Path
+    templates: Path
+    poll_seconds: int
+    timeout_seconds: int
+    max_mail_bytes: int
+
+
+def section(data, name):
+    value = data.get(name, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"[{name}] должен быть разделом TOML.")
+    return value
+
+
+def word(data, key, default=""):
+    value = data.get(key, default)
+    if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
+        raise ValueError(f"Укажите корректное значение параметра {key}.")
+    return value.strip()
+
+
+def number(data, key, default, low, high):
+    value = data.get(key, default)
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"Параметр {key} должен быть целым числом от {low} до {high}.")
+    return value
+
+
+def port(data, default):
+    return number(data, "port", default, 1, 65535)
+
+
+def secret(data, variable, default):
+    name = word(data, variable, default)
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name):
+        raise ValueError(f"{variable} должен содержать имя переменной окружения.")
+    if not os.environ.get(name):
+        raise ValueError(f"Установите переменную окружения {name}.")
+    return os.environ[name]
+
+
+def address(data, key):
+    text = word(data, key)
+    try:
+        result = Address(addr_spec=text)
+        if not result.username or not result.domain or not text.isascii():
+            raise ValueError
+    except (ValueError, IndexError, HeaderParseError) as exc:
+        raise ValueError(f"Укажите один почтовый адрес в параметре {key}.") from exc
+    return result.addr_spec
+
+
+def load(path):
+    with path.open("rb") as file:
+        data = tomllib.load(file)
+    imap = section(data, "imap")
+    smtp = section(data, "smtp")
+    service = section(data, "service")
+    tls = word(smtp, "tls", "ssl")
+    if tls not in {"ssl", "starttls"}:
+        raise ValueError("Параметр SMTP tls принимает ssl или starttls.")
+    smtp_user = smtp.get("username", "")
+    if smtp_user != "":
+        smtp_user = word(smtp, "username")
+    return Settings(
+        ImapSettings(
+            word(imap, "host"), port(imap, 993), word(imap, "username"),
+            secret(imap, "password_env", "FINES_IMAP_PASSWORD"), word(imap, "folder"),
+        ),
+        SmtpSettings(
+            word(smtp, "host"), port(smtp, 465 if tls == "ssl" else 587), tls, smtp_user,
+            secret(smtp, "password_env", "FINES_SMTP_PASSWORD") if smtp_user else "",
+            address(smtp, "sender"), address(smtp, "recipient"),
+        ),
+        path.parent / word(service, "database", "state/fines.sqlite3"),
+        path.parent / word(service, "templates", "templates.json"),
+        number(service, "poll_seconds", 60, 1, 86400),
+        number(service, "timeout_seconds", 30, 1, 300),
+        number(service, "max_mail_bytes", 15 * 1024 * 1024, 1024, 50 * 1024 * 1024),
+    )

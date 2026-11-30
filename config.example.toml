@@ -1,0 +1,22 @@
+[imap]
+host = "imap.example.com"
+port = 993
+username = "fines@example.com"
+password_env = "FINES_IMAP_PASSWORD"
+folder = "Штрафы"
+
+[smtp]
+host = "smtp.example.com"
+port = 465
+tls = "ssl"
+username = "fines@example.com"
+password_env = "FINES_SMTP_PASSWORD"
+sender = "fines@example.com"
+recipient = "review@example.com"
+
+[service]
+templates = "templates.json"
+database = "state/fines.sqlite3"
+poll_seconds = 60
+timeout_seconds = 30
+max_mail_bytes = 15728640
