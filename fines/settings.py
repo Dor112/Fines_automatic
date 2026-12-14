@@ -67,13 +67,13 @@ def port(data, default):
     return number(data, "port", default, 1, 65535)
 
 
-def secret(data, variable, default):
+def secret(data, variable, default, environ, required):
     name = word(data, variable, default)
     if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name):
         raise ValueError(f"{variable} должен содержать имя переменной окружения.")
-    if not os.environ.get(name):
+    if required and not environ.get(name):
         raise ValueError(f"Установите переменную окружения {name}.")
-    return os.environ[name]
+    return environ.get(name, "")
 
 
 def address(data, key):
@@ -90,6 +90,10 @@ def address(data, key):
 def load(path):
     with path.open("rb") as file:
         data = tomllib.load(file)
+    return from_mapping(path, data, os.environ)
+
+
+def from_mapping(path, data, environ, *, require_passwords=True):
     imap = section(data, "imap")
     smtp = section(data, "smtp")
     service = section(data, "service")
@@ -102,11 +106,12 @@ def load(path):
     return Settings(
         ImapSettings(
             word(imap, "host"), port(imap, 993), word(imap, "username"),
-            secret(imap, "password_env", "FINES_IMAP_PASSWORD"), word(imap, "folder"),
+            secret(imap, "password_env", "FINES_IMAP_PASSWORD", environ, require_passwords),
+            word(imap, "folder"),
         ),
         SmtpSettings(
             word(smtp, "host"), port(smtp, 465 if tls == "ssl" else 587), tls, smtp_user,
-            secret(smtp, "password_env", "FINES_SMTP_PASSWORD") if smtp_user else "",
+            secret(smtp, "password_env", "FINES_SMTP_PASSWORD", environ, require_passwords) if smtp_user else "",
             address(smtp, "sender"), address(smtp, "recipient"),
         ),
         path.parent / word(service, "database", "state/fines.sqlite3"),
