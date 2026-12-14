@@ -1,4 +1,4 @@
-"""IMAP ingestion and SMTP notices for both outcomes."""
+"""Read new fines from one IMAP folder and send a consolidated SMTP report."""
 
 import base64
 from contextlib import suppress
@@ -28,7 +28,7 @@ IMAP_REPLIES = {
     "AUTHENTICATIONFAILED": "сервер отклонил вход. Проверьте формат логина, пароль и разрешение на вход по IMAP",
     "AUTHORIZATIONFAILED": "учётной записи не разрешён доступ к ящику",
     "PRIVACYREQUIRED": "сервер требует дополнительной защиты подключения",
-    "NONEXISTENT": "папка не найдена. Проверьте её имя или попробуйте INBOX для входящих",
+    "NONEXISTENT": "папка не найдена. Уточните полный путь к папке «Штрафы»",
     "NOPERM": "у учётной записи нет прав на эту операцию",
     "UNAVAILABLE": "сервер или папка временно недоступны",
 }
@@ -169,33 +169,38 @@ def inspect_message(raw, templates, *, own_sender=None):
     return MailInspection(subject, sender, date, names, result)
 
 
-def notification_subject(subject, result):
-    return f"{'[ПРОВЕРЕНО]' if result.ok else '[ПРОВЕРИТЬ]'} {subject}"
+def report_entry(subject, ok):
+    return f"{'[ПРОВЕРЕНО]' if ok else '[ПРОВЕРИТЬ]'} {subject}"
 
 
-def notice(settings, mailbox, validity, uid, subject, result, original):
+def report_message(settings, mailbox, validity, items):
+    smtp = settings.smtp
+    review = sum(row["status"] == "review" for row in items)
+    passed = len(items) - review
     message = EmailMessage(policy=policy.SMTP)
-    message["From"] = settings.sender
-    message["To"] = settings.recipient
-    message["Subject"] = notification_subject(subject, result)
-    message["Date"] = formatdate(localtime=False)
-    identifier = sha256(json.dumps([mailbox, validity, uid]).encode()).hexdigest()[:40]
-    message["Message-ID"] = f"<fines-{identifier}@{settings.sender.rsplit('@', 1)[1]}>"
+    message["From"] = smtp.sender
+    message["To"] = smtp.recipient
+    message["Subject"] = f"Штрафы — проверено {len(items)}, требуют проверки {review}"
+    message["Date"] = formatdate(items[0]["created_at"], localtime=False)
+    key = [mailbox, validity, smtp.sender, smtp.recipient, [row["uid"] for row in items]]
+    identifier = sha256(json.dumps(key).encode()).hexdigest()[:40]
+    message["Message-ID"] = f"<fines-report-{identifier}@{smtp.sender.rsplit('@', 1)[1]}>"
     message[LOOP_HEADER] = "1"
     lines = [
-        "Результат проверки — соответствует шаблону." if result.ok
-        else "Результат проверки — требуется ручная проверка.",
-        f"Вид штрафа — {result.kind or 'не определён'}.",
+        f"Папка «{settings.imap.folder}» · Проверено писем — {len(items)}",
+        f"Соответствуют шаблону — {passed} · Требуют проверки — {review}",
         "",
-        result.reason,
-        "",
-        f"UID письма — {uid} (UIDVALIDITY {validity}).",
     ]
-    if not result.ok and original is None:
-        lines.append("Исходное письмо доступно во входящей папке IMAP.")
+    for row in sorted(items, key=lambda item: item["status"] == "ok"):
+        ok = row["status"] == "ok"
+        lines.append(report_entry(row["subject"], ok))
+        lines.append(f"UID {row['uid']} · {row['kind'] or 'Вид штрафа не определён'}")
+        if row["documents"]:
+            lines.append(f"DOCX — {row['documents']}")
+        if not ok:
+            lines.append(row["reason"])
+        lines.append("")
     message.set_content("\n".join(lines))
-    if not result.ok and original is not None:
-        message.add_attachment(original, maintype="application", subtype="octet-stream", filename="original.eml")
     return message.as_bytes()
 
 
@@ -226,7 +231,7 @@ def still_present(client, uid):
 
 
 def open_folder(client, folder):
-    hint = "проверьте имя папки и права доступа. Для папки «Входящие» укажите INBOX"
+    hint = "проверьте полный путь к папке «Штрафы» и права доступа"
     try:
         imap_request("Открытие папки (SELECT)", client.select, folder, fallback=hint)
     except imaplib.IMAP4.readonly:
@@ -236,6 +241,18 @@ def open_folder(client, folder):
     joined = b" ".join(item for item in flags or () if isinstance(item, bytes))
     supported = joined.strip(b"() ").split()
     return b"\\*" in supported or MARK.lower().encode() in [f.lower() for f in supported]
+
+
+def initial_boundary(client):
+    _, raw = client.response("UIDNEXT")
+    if raw and raw != [None]:
+        values = numbers(raw)
+        if len(values) != 1 or values[0] < 1:
+            raise ImapFailure("Открытие папки: некорректный UIDNEXT.")
+        return values[0] - 1
+    # Some servers omit UIDNEXT. Ask only for the highest UID, without fetching messages.
+    data = imap_request("Поиск последнего UID (SEARCH)", client.uid, "SEARCH", None, "UID", "*")
+    return max(numbers(data), default=0)
 
 
 def scan(client, db, settings, templates):
@@ -251,7 +268,15 @@ def scan(client, db, settings, templates):
         raise ImapFailure("Открытие папки: сервер не указал UIDVALIDITY.")
     validity = generations[0]
     mailbox = json.dumps([imap.host.lower(), imap.port, imap.username, imap.folder], ensure_ascii=False)
-    start = state.last_uid(db, mailbox, validity) + 1
+    last = state.last_uid(db, mailbox, validity)
+    if last is None:
+        boundary = initial_boundary(client)
+        state.initialize(db, mailbox, validity, boundary)
+        LOG.info("Папка «%s» подключена. Архив до UID %s пропущен. Ожидаю новые письма.",
+                 imap.folder, boundary)
+        return mailbox, validity
+    start = last + 1
+    checked = reviews = 0
     data = imap_request("Поиск новых писем (SEARCH)", client.uid, "SEARCH", None, "UID", f"{start}:*")
     for uid in sorted({n for n in numbers(data) if n >= start}):
         size = fetch_size(client, uid)
@@ -262,30 +287,34 @@ def scan(client, db, settings, templates):
                 raise ImapFailure("Чтение письма: сервер не вернул тело найденного письма.")
             state.record(db, mailbox, validity, uid, "gone")
             continue
+        documents = ""
         if oversized or len(raw) > settings.max_mail_bytes:
             subject = "Письмо превышает лимит размера"
             result = Result(False, None, "Лимит размера входящего письма превышен.")
-            raw = None
         else:
             inspected = inspect_message(raw, templates, own_sender=smtp.sender)
             subject, result = inspected.subject, inspected.result
+            documents = " ".join(", ".join(inspected.docx_names).split())[:500]
         if result is None:
             state.record(db, mailbox, validity, uid, "ignored")
             continue
         status = "ok" if result.ok else "review"
-        outgoing = notice(smtp, mailbox, validity, uid, subject, result, raw)
-        state.record(db, mailbox, validity, uid, status, outgoing, smtp.sender, smtp.recipient)
-        LOG.info("UID %s: %s, уведомление поставлено в очередь.", uid, status)
+        state.record(db, mailbox, validity, uid, status, subject=subject, documents=documents,
+                     result=result, smtp=smtp)
+        checked += 1
+        reviews += not result.ok
 
-    pending = state.marks(db, mailbox, validity)
-    if pending and not can_mark:
+    LOG.info("Папка «%s». Проверено новых писем — %s, требуют проверки — %s.", imap.folder, checked, reviews)
+
+    if reviews and not can_mark:
         LOG.warning("Папка IMAP не поддерживает метку %s. Статусы сохранены в SQLite.", MARK)
     if can_mark:
-        for uid in pending:
+        for uid in state.marks(db, mailbox, validity):
             imap_request(
                 "Запись метки (STORE)", client.uid, "STORE", str(uid), "+FLAGS.SILENT", f"({MARK})"
             )
             state.marked(db, mailbox, validity, uid)
+    return mailbox, validity
 
 
 def smtp_error_reason(exc):
@@ -356,7 +385,6 @@ def submit(smtp, timeout, payload, sender, recipient):
 
 def cycle(db, settings, templates):
     imap = settings.imap
-    ok = True
     client = None
     try:
         context = ssl.create_default_context()
@@ -374,27 +402,28 @@ def cycle(db, settings, templates):
                 "Подключение", "проверьте адрес и порт IMAP с TLS", imaplib.IMAP4_SSL,
                 imap.host, imap.port, ssl_context=context, timeout=settings.timeout_seconds,
             )
-        scan(client, db, settings, templates)
+        mailbox, validity = scan(client, db, settings, templates)
     except ImapFailure as exc:
         LOG.error("Ошибка IMAP. %s", exc)
-        ok = False
+        return False
     except IMAP_ERRORS as exc:
         LOG.error("Ошибка IMAP при обработке папки: %s.", imap_exception_reason(exc, "неожиданный ответ сервера"))
-        ok = False
+        return False
     finally:
         if client is not None:
             with suppress(imaplib.IMAP4.error, OSError):
                 client.logout()
 
-    def send(payload, sender, recipient):
-        return submit(settings.smtp, settings.timeout_seconds, payload, sender, recipient)
+    def send(items):
+        payload = report_message(settings, mailbox, validity, items)
+        submit(settings.smtp, settings.timeout_seconds, payload, settings.smtp.sender, settings.smtp.recipient)
 
-    while delivery := state.deliver_next(db, send):
-        uid, success, error = delivery
-        if success:
-            LOG.info("UID %s: SMTP принял уведомление.", uid)
-        else:
+    delivery = state.deliver_report(db, mailbox, validity, settings.smtp, send)
+    if delivery:
+        count, error = delivery
+        if error is not None:
             reason = str(error) if isinstance(error, SmtpFailure) else smtp_error_reason(error)
-            LOG.warning("UID %s: ошибка SMTP. %s. Повтор запланирован.", uid, reason)
+            LOG.warning("Ошибка SMTP. %s. Повтор отправки сводного отчёта запланирован.", reason)
             return False
-    return ok
+        LOG.info("SMTP принял сводный отчёт. Писем в отчёте — %s.", count)
+    return True

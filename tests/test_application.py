@@ -1,4 +1,5 @@
 from contextlib import redirect_stdout
+from dataclasses import replace
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -69,19 +70,28 @@ class FakeImap:
         self.messages = messages
         self.flags = flags
         self.marked = []
+        self.selected = []
+        self.fetched = []
+        self.validity = b"28"
+        self.omit_uidnext = False
 
     def login(self, username, password):
         return "OK", []
 
     def select(self, folder):
-        return "OK", [b"3"]
+        self.selected.append(folder)
+        return "OK", [str(len(self.messages)).encode()]
 
     def response(self, command):
-        data = {"PERMANENTFLAGS": [self.flags], "UIDVALIDITY": [b"28"]}
+        next_uid = str(max(self.messages, default=0) + 1).encode()
+        data = {"PERMANENTFLAGS": [self.flags], "UIDVALIDITY": [self.validity],
+                "UIDNEXT": [None if self.omit_uidnext else next_uid]}
         return command, data[command]
 
     def uid(self, command, *args):
         if command == "SEARCH":
+            if args[2] == "*":
+                return "OK", [str(max(self.messages)).encode() if self.messages else b""]
             start = int(args[2].split(":")[0])
             return "OK", [" ".join(str(uid) for uid in self.messages if uid >= start).encode()]
         uid = int(args[0])
@@ -90,6 +100,7 @@ class FakeImap:
             return "OK", [None]
         raw = self.messages[uid]
         if args[1] == "(RFC822.SIZE)":
+            self.fetched.append(uid)
             return "OK", [f"1 (UID {uid} RFC822.SIZE {len(raw)})".encode()]
         if args[1].startswith("(BODY.PEEK[]<0."):
             return "OK", [(f"1 (UID {uid} BODY[]<0> {{{len(raw)}}}".encode(), raw), b")"]
@@ -103,6 +114,121 @@ class ApplicationTests(unittest.TestCase):
     def setUp(self):
         self.references = {"opkc-mcc": read_docx(document("Образец", yellow=True), masks=True)}
 
+    def mail_config(self, tmp, folder="Штрафы"):
+        return Settings(
+            ImapSettings("imap.example.net", 993, "fines@example.net", "test", folder),
+            SmtpSettings("smtp.example.net", 465, "ssl", "", "", "bot@example.net", "team@example.net"),
+            Path(tmp) / "state.sqlite3", Path(tmp) / "templates.json", 60, 10, 1_000_000,
+        )
+
+    def test_only_a_fines_folder_is_allowed(self):
+        for name in ("INBOX", "Входящие", "", "*", "%/Штрафы", "Штрафы/Архив", "Все штрафы", "Штрафы*"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Штрафы"):
+                self.mail_config(".", name)
+        for name in ("штрафы", "INBOX/Штрафы", "INBOX.Штрафы", "Входящие/ШТРАФЫ"):
+            self.assertEqual(self.mail_config(".", name).imap.folder, name)
+
+    def test_skip_archive_and_legacy_queue_then_send_one_report(self):
+        server = FakeImap(dict.fromkeys(range(1, 451), b"archive"))
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.mail_config(tmp, "INBOX/Штрафы")
+            with (patch.object(mail.imaplib, "IMAP4_SSL", return_value=server),
+                  patch.object(mail, "submit") as send):
+                with state.open_db(config.database) as db:
+                    key = '["imap.example.net", 993, "fines@example.net", "INBOX/Штрафы"]'
+                    with db:
+                        db.executemany(
+                            """INSERT INTO mail (mailbox, validity, uid, status, needs_mark, outgoing,
+                            sender, recipient) VALUES (?, 28, ?, 'review', 1, ?, ?, ?)""",
+                            [(key if uid == 1 else "INBOX", uid, b"old", config.smtp.sender,
+                              config.smtp.recipient) for uid in range(1, 451)],
+                        )
+                    self.assertTrue(mail.cycle(db, config, self.references))
+                    send.assert_not_called()
+                    self.assertEqual(server.fetched, [])
+                with state.open_db(config.database) as db:
+                    self.assertTrue(mail.cycle(db, config, self.references))
+                    send.assert_not_called()
+                    self.assertEqual(server.marked, [])
+                    server.messages.update(dict.fromkeys(range(451, 461), wire(document("Банк"))))
+                    self.assertTrue(mail.cycle(db, config, self.references))
+                    self.assertTrue(mail.cycle(db, config, self.references))
+                    send.assert_called_once()
+                    summary = BytesParser(policy=policy.default).parsebytes(send.call_args.args[2])
+                    self.assertIn("проверено 10, требуют проверки 0", str(summary["Subject"]))
+                    self.assertEqual(summary.get_content().count("[ПРОВЕРЕНО]"), 10)
+                    self.assertEqual(server.selected, [mail.mailbox_name("INBOX/Штрафы")] * 4)
+                    self.assertEqual(server.fetched, list(range(451, 461)))
+                    self.assertFalse(server.marked)
+                    self.assertEqual(db.execute("SELECT COUNT(outgoing) FROM mail").fetchone()[0], 450)
+
+    def test_new_validity_skips_old_messages_even_without_uidnext(self):
+        server = FakeImap({})
+        server.omit_uidnext = True
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.mail_config(tmp)
+            with state.open_db(config.database) as db:
+                mail.scan(server, db, config, self.references)
+                server.messages[1] = wire(document("Банк"))
+                mail.scan(server, db, config, self.references)
+                server.validity = b"29"
+                server.messages[2] = b"archive"
+                mail.scan(server, db, config, self.references)
+                server.messages[3] = wire(document("Банк"))
+                mail.scan(server, db, config, self.references)
+                self.assertEqual(server.fetched, [1, 3])
+
+    def test_retry_merges_results_only_for_same_folder_and_recipient(self):
+        server = FakeImap({})
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.mail_config(tmp)
+            with (state.open_db(config.database) as db,
+                  patch.object(mail.imaplib, "IMAP4_SSL", return_value=server),
+                  patch.object(mail, "submit") as send,
+                  patch.object(state.time, "time", return_value=1_700_000_000) as now):
+                self.assertTrue(mail.cycle(db, config, self.references))
+                server.messages[1] = wire(document("Банк"))
+                send.side_effect = mail.SmtpFailure("test")
+                with self.assertLogs("fines.mail", level="WARNING"):
+                    self.assertFalse(mail.cycle(db, config, self.references))
+                send.side_effect = None
+                server.messages[2] = wire(b"broken")
+                self.assertTrue(mail.cycle(db, config, self.references))
+                now.return_value = 1_700_000_100
+                other = replace(config, smtp=replace(config.smtp, recipient="other@example.net"))
+                self.assertTrue(mail.cycle(db, other, self.references))
+                self.assertTrue(mail.cycle(db, self.mail_config(tmp, "INBOX/Штрафы"), self.references))
+                send.assert_called_once()
+                with patch.object(server, "select", return_value=("NO", [b"[NONEXISTENT]"])):
+                    with self.assertLogs("fines.mail", level="ERROR"):
+                        self.assertFalse(mail.cycle(db, config, self.references))
+                send.assert_called_once()
+                self.assertTrue(mail.cycle(db, config, self.references))
+                self.assertEqual(send.call_count, 2)
+                summary = BytesParser(policy=policy.default).parsebytes(send.call_args.args[2])
+                self.assertIn("проверено 2, требуют проверки 1", str(summary["Subject"]))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM report_items").fetchone()[0], 0)
+
+    def test_interrupted_scan_resumes_before_reporting(self):
+        server = FakeImap({})
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.mail_config(tmp)
+            with (state.open_db(config.database) as db,
+                  patch.object(mail.imaplib, "IMAP4_SSL", return_value=server),
+                  patch.object(mail, "submit") as send):
+                self.assertTrue(mail.cycle(db, config, self.references))
+                raw = wire(document("Банк"))
+                server.messages.update({1: raw, 2: raw})
+                with (patch.object(mail, "fetch_body", side_effect=[raw, mail.ImapFailure("test")]),
+                      self.assertLogs("fines.mail", level="ERROR")):
+                    self.assertFalse(mail.cycle(db, config, self.references))
+                send.assert_not_called()
+                self.assertTrue(mail.cycle(db, config, self.references))
+                self.assertEqual(server.fetched, [1, 2, 2])
+                send.assert_called_once()
+                summary = BytesParser(policy=policy.default).parsebytes(send.call_args.args[2])
+                self.assertEqual(summary.get_content().count("[ПРОВЕРЕНО]"), 2)
+
     def test_smtp_tls_error_names_step_and_keeps_pending_notification(self):
         server = FakeImap({})
         error = ssl.SSLError("synthetic server response")
@@ -110,7 +236,7 @@ class ApplicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             config = Settings(
-                ImapSettings("imap.example.test", 993, "fines@example.test", "test", "INBOX"),
+                ImapSettings("imap.example.test", 993, "fines@example.test", "test", "Штрафы"),
                 SmtpSettings("smtp.example.test", 25, "ssl", "", "", "bot@example.test", "team@example.test"),
                 path / "fines.sqlite3", path / "templates.json", 60, 10, 1_000_000,
             )
@@ -118,9 +244,10 @@ class ApplicationTests(unittest.TestCase):
                   patch.object(mail.imaplib, "IMAP4_SSL", return_value=server),
                   patch.object(mail.smtplib, "SMTP_SSL", side_effect=error),
                   self.assertLogs("fines.mail", level="WARNING") as logs):
-                state.record(db, "test", 1, 2, "review", b"notice", config.smtp.sender, config.smtp.recipient)
+                self.assertTrue(mail.cycle(db, config, self.references))
+                server.messages[2] = wire(document("Банк"))
                 self.assertFalse(mail.cycle(db, config, self.references))
-                status = db.execute("SELECT attempts, outgoing IS NOT NULL FROM mail").fetchone()
+                status = db.execute("SELECT attempts, (SELECT COUNT(*) FROM report_items) FROM mail").fetchone()
                 self.assertEqual(tuple(status), (1, 1))
             message = "\n".join(logs.output)
             self.assertIn("Подключение с TLS (ssl)", message)
@@ -130,7 +257,7 @@ class ApplicationTests(unittest.TestCase):
     def test_smtp_adds_ca_file_to_verified_starttls_context(self):
         config_path = Path("settings") / "config.toml"
         config = settings.from_mapping(config_path, {
-            "imap": {"host": "imap.example.test", "username": "fines@example.test", "folder": "INBOX"},
+            "imap": {"host": "imap.example.test", "username": "fines@example.test", "folder": "Штрафы"},
             "smtp": {
                 "host": "smtp.example.test", "port": 25, "tls": "starttls", "ca_file": "corporate.pem",
                 "sender": "bot@example.test", "recipient": "team@example.test",
@@ -174,6 +301,7 @@ class ApplicationTests(unittest.TestCase):
                 path / "fines.sqlite3", path / "templates.json", 60, 10, 1_000_000,
             )
             with state.open_db(config.database) as db, patch.object(mail.imaplib, "IMAP4_SSL", return_value=server):
+                self.assertTrue(mail.cycle(db, config, self.references))
                 for scenario, message in cases:
                     with self.subTest(message=message), scenario, self.assertLogs("fines.mail", level="ERROR") as logs:
                         self.assertFalse(mail.cycle(db, config, self.references))
@@ -185,7 +313,7 @@ class ApplicationTests(unittest.TestCase):
         server = FakeImap({})
         phases = []
         data = {
-            "imap": {"host": "imap.example.test", "username": "fines@example.test", "folder": "INBOX"},
+            "imap": {"host": "imap.example.test", "username": "fines@example.test", "folder": "Штрафы"},
             "smtp": {"host": "smtp.example.test", "sender": "bot@example.test", "recipient": "team@example.test"},
         }
 
@@ -325,8 +453,7 @@ class ApplicationTests(unittest.TestCase):
         good = wire(document("Новое название"))
         bad = wire(document("Другое название", "исправленная часть"))
         smtp = SmtpSettings("smtp.example.net", 465, "ssl", "", "", "bot@example.net", "team@example.net")
-        loop = mail.notice(smtp, "mailbox", 28, 1, "Проверено", check_document(document("ООО"), self.references), good)
-        server = FakeImap({1: good, 2: bad, 3: loop})
+        server = FakeImap({})
         sent = []
 
         def submit(_settings, _timeout, raw, sender, recipient):
@@ -344,40 +471,48 @@ class ApplicationTests(unittest.TestCase):
             )
             with patch.object(mail.imaplib, "IMAP4_SSL", return_value=server), patch.object(mail, "submit", submit):
                 with state.open_db(settings.database) as db, patch.object(state.time, "time", return_value=100):
+                    self.assertTrue(mail.cycle(db, settings, self.references))
+                    server.messages.update({1: good, 2: bad})
                     with self.assertLogs("fines.mail", level="WARNING"):
                         self.assertFalse(mail.cycle(db, settings, self.references))
                     rows = db.execute("SELECT status, attempts FROM mail ORDER BY uid").fetchall()
-                    self.assertEqual([tuple(row) for row in rows], [("ok", 1), ("review", 0), ("ignored", 0)])
+                    self.assertEqual([tuple(row) for row in rows], [("ok", 1), ("review", 1)])
                 with state.open_db(settings.database) as db, patch.object(state.time, "time", return_value=200):
                     self.assertTrue(mail.cycle(db, settings, self.references))
+                    server.messages[3] = sent[-1]
                     self.assertTrue(mail.cycle(db, settings, self.references))
-                    count = db.execute("SELECT COUNT(*) FROM mail WHERE outgoing IS NOT NULL").fetchone()[0]
+                    self.assertEqual(db.execute("SELECT status FROM mail WHERE uid=3").fetchone()[0], "ignored")
+                    count = db.execute("SELECT COUNT(*) FROM report_items").fetchone()[0]
                     self.assertEqual(count, 0)
 
         self.assertEqual(server.marked, [(2, "+FLAGS.SILENT", "(FinesNeedsReview)")])
-        self.assertEqual(len(sent), 3)
-        self.assertEqual(sent[0], sent[2])
-        notices = [BytesParser(policy=policy.default).parsebytes(raw) for raw in sent[:2]]
-        self.assertTrue(str(notices[0]["Subject"]).startswith("[ПРОВЕРЕНО]"))
-        self.assertTrue(str(notices[1]["Subject"]).startswith("[ПРОВЕРИТЬ]"))
-        self.assertIn("исправленная часть", notices[1].get_body().get_content())
-        attached, = notices[1].iter_attachments()
-        self.assertEqual(attached.get_payload(decode=True), bad)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0], sent[1])
+        summary = BytesParser(policy=policy.default).parsebytes(sent[0])
+        self.assertIn("проверено 2, требуют проверки 1", str(summary["Subject"]))
+        body = summary.get_content()
+        self.assertLess(body.index("[ПРОВЕРИТЬ]"), body.index("[ПРОВЕРЕНО]"))
+        for expected in ("исправленная часть", "Уведомление", "test.docx", "UID 1", "UID 2",
+                         "Соответствуют шаблону — 1"):
+            self.assertIn(expected, body)
+        self.assertFalse(list(summary.iter_attachments()))
 
     def test_accept_notice_if_imap_keyword_unsupported(self):
         smtp = SmtpSettings("smtp.example.net", 465, "ssl", "", "", "bot@example.net", "team@example.net")
-        server = FakeImap({1: wire(b"damaged")}, flags=rb"(\Seen)")
+        server = FakeImap({}, flags=rb"(\Seen)")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             settings = Settings(
-                ImapSettings("imap.example.net", 993, "fines@example.net", "test", "INBOX"),
+                ImapSettings("imap.example.net", 993, "fines@example.net", "test", "Штрафы"),
                 smtp, path / "state.sqlite3", path / "templates.json", 60, 10, 1_000_000,
             )
             with state.open_db(settings.database) as db, self.assertLogs("fines.mail", level="WARNING"):
                 mail.scan(server, db, settings, self.references)
-                status, needs_mark, payload = db.execute("SELECT status, needs_mark, outgoing FROM mail").fetchone()
+                server.messages[1] = wire(b"damaged")
+                mail.scan(server, db, settings, self.references)
+                status, needs_mark = db.execute("SELECT status, needs_mark FROM mail").fetchone()
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM report_items").fetchone()[0], 1)
         self.assertEqual((status, needs_mark), ("review", 1))
-        self.assertIsNotNone(payload)
         self.assertFalse(server.marked)
 
 

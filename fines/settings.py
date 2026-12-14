@@ -22,6 +22,15 @@ class ImapSettings:
     folder: str
     tls: str = "ssl"
 
+    def __post_init__(self):
+        parts = re.split(r"[/\\.]", self.folder)
+        if (parts[-1].casefold() != "штрафы" or not all(parts)
+                or any(c in "*%" or ord(c) < 32 for c in self.folder)):
+            raise ValueError(
+                "Разрешена только папка «Штрафы». Для вложенной папки укажите полный путь, "
+                "например INBOX/Штрафы. Опрос всей папки INBOX запрещён."
+            )
+
 
 @dataclass(frozen=True)
 class SmtpSettings:

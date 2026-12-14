@@ -4,7 +4,7 @@ import re
 
 from .checker import check_document
 from .docx import MAX_DOCX
-from .mail import inspect_message, notification_subject
+from .mail import inspect_message, report_entry
 from .settings import DEFAULT_MAX_MAIL_BYTES
 
 
@@ -39,7 +39,7 @@ def mail_report(path, templates):
         f"Отправитель — {display_line(inspected.sender) or 'не указан'}",
         f"Дата письма — {display_line(inspected.date) or 'не указана'}",
         f"Вложения DOCX — {filenames or 'не найдены'}",
-        f"Тема уведомления — {display_line(notification_subject(inspected.subject, result))}",
+        f"Строка отчёта — {display_line(report_entry(inspected.subject, result.ok))}",
         f"Вид штрафа — {result.kind or 'не определён'}",
         result.reason,
     ))

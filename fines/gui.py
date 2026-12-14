@@ -156,7 +156,7 @@ class Window:
         self.stop_button.pack(side="left")
         self.status = tk.StringVar(value="Опрос остановлен")
         ttk.Label(actions, textvariable=self.status, style="Muted.TLabel").pack(side="right")
-        ttk.Label(panel, text="Первый запуск проверяет все письма в выбранной папке.",
+        ttk.Label(panel, text="Только новые письма в «Штрафах». Первый запуск пропускает архив. Один отчёт за цикл.",
                   style="Muted.TLabel").pack(anchor="w", pady=(4, 8))
         ttk.Label(panel, text="Журнал", style="Section.TLabel").pack(anchor="w")
         self.journal = self.text_area(panel, height=4)
@@ -176,6 +176,8 @@ class Window:
             if name == "tls":
                 entry = ttk.Combobox(group, values=("ssl", "starttls"), textvariable=variable, state="readonly")
                 entry.bind("<<ComboboxSelected>>", lambda _event: self.tls_port_changed(key, ports))
+            elif name == "folder":
+                entry = ttk.Combobox(group, values=("Штрафы", "INBOX/Штрафы", "INBOX.Штрафы"), textvariable=variable)
             else:
                 entry = ttk.Entry(group, textvariable=variable, show="*" if name == "password" else "")
             entry.grid(row=row, column=1, columnspan=1 if name == "ca_file" else 2, sticky="ew", pady=2)
@@ -322,7 +324,7 @@ class Window:
             templates = load_references(config.templates)
             with state.open_db(config.database) as db:
                 while not self.stop_requested.is_set():
-                    logger.info("Опрос папки IMAP начат.")
+                    logger.info("Опрос папки IMAP «%s» начат.", config.imap.folder)
                     ok = cycle(db, config, templates)
                     logger.info("Цикл завершён%s.", "" if ok else " с ошибкой")
                     if once:
