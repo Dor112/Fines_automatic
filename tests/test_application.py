@@ -103,6 +103,30 @@ class ApplicationTests(unittest.TestCase):
     def setUp(self):
         self.references = {"opkc-mcc": read_docx(document("Образец", yellow=True), masks=True)}
 
+    def test_smtp_tls_error_names_step_and_keeps_pending_notification(self):
+        server = FakeImap({})
+        error = ssl.SSLError("synthetic server response")
+        error.reason = "WRONG_VERSION_NUMBER"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            config = Settings(
+                ImapSettings("imap.example.test", 993, "fines@example.test", "test", "INBOX"),
+                SmtpSettings("smtp.example.test", 25, "ssl", "", "", "bot@example.test", "team@example.test"),
+                path / "fines.sqlite3", path / "templates.json", 60, 10, 1_000_000,
+            )
+            with (state.open_db(config.database) as db,
+                  patch.object(mail.imaplib, "IMAP4_SSL", return_value=server),
+                  patch.object(mail.smtplib, "SMTP_SSL", side_effect=error),
+                  self.assertLogs("fines.mail", level="WARNING") as logs):
+                state.record(db, "test", 1, 2, "review", b"notice", config.smtp.sender, config.smtp.recipient)
+                self.assertFalse(mail.cycle(db, config, self.references))
+                status = db.execute("SELECT attempts, outgoing IS NOT NULL FROM mail").fetchone()
+                self.assertEqual(tuple(status), (1, 1))
+            message = "\n".join(logs.output)
+            self.assertIn("Подключение с TLS (ssl)", message)
+            self.assertIn("ответ сервера не соответствует TLS", message)
+            self.assertNotIn("synthetic server response", message)
+
     def test_imap_error_journal_identifies_step_without_echoing_secrets(self):
         server = FakeImap({})
         password = "do-not-log-this-password"

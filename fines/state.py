@@ -91,7 +91,7 @@ def deliver_next(db, send):
                 "UPDATE mail SET attempts=?, next_attempt=? WHERE mailbox=? AND validity=? AND uid=?",
                 (attempts, int(time.time()) + delay, *key),
             )
-            return job["uid"], False, type(exc).__name__
+            return job["uid"], False, exc
         db.execute(
             """UPDATE mail SET outgoing=NULL, sender=NULL, recipient=NULL, sent_at=?
             WHERE mailbox=? AND validity=? AND uid=?""",

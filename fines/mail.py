@@ -38,6 +38,10 @@ class ImapFailure(RuntimeError):
     pass
 
 
+class SmtpFailure(OSError):
+    pass
+
+
 @dataclass(frozen=True)
 class MailInspection:
     subject: str
@@ -284,21 +288,58 @@ def scan(client, db, settings, templates):
             state.marked(db, mailbox, validity, uid)
 
 
+def smtp_error_reason(exc):
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "проверка сертификата TLS не прошла. Уточните имя сервера и доверенный сертификат"
+    if isinstance(exc, ssl.SSLError):
+        if getattr(exc, "reason", None) in {"WRONG_VERSION_NUMBER", "UNKNOWN_PROTOCOL"}:
+            return "ответ сервера не соответствует TLS. Проверьте сочетание порта и режима защиты"
+        return "TLS-рукопожатие завершилось ошибкой. Уточните параметры TLS сервера"
+    if isinstance(exc, smtplib.SMTPAuthenticationError):
+        return f"сервер отклонил авторизацию (SMTP {exc.smtp_code})"
+    if isinstance(exc, smtplib.SMTPRecipientsRefused):
+        return "сервер отклонил получателя"
+    if isinstance(exc, smtplib.SMTPResponseException):
+        return f"сервер вернул код SMTP {exc.smtp_code}"
+    if isinstance(exc, smtplib.SMTPNotSupportedError):
+        return "сервер не объявил поддержку этой команды"
+    if isinstance(exc, smtplib.SMTPServerDisconnected):
+        return "сервер оборвал соединение или не ответил"
+    if isinstance(exc, socket.gaierror):
+        return "имя сервера не разрешилось. Проверьте адрес и доступ к корпоративной сети"
+    if isinstance(exc, TimeoutError):
+        return "сервер не ответил вовремя. Проверьте сеть и порт"
+    if isinstance(exc, ConnectionRefusedError):
+        return "сервер отклонил TCP-соединение. Проверьте адрес и порт"
+    if isinstance(exc, UnicodeError):
+        return "указанный способ авторизации не поддерживает символы в учётных данных"
+    return "сбой сетевого соединения"
+
+
 def submit(smtp, timeout, payload, sender, recipient):
-    context = ssl.create_default_context()
-    if smtp.tls == "ssl":
-        client = smtplib.SMTP_SSL(smtp.host, smtp.port, timeout=timeout, context=context)
-    else:
-        client = smtplib.SMTP(smtp.host, smtp.port, timeout=timeout)
+    client = None
+    stage = "Подключение"
     try:
+        context = ssl.create_default_context()
+        if smtp.tls == "ssl":
+            stage = "Подключение с TLS (ssl)"
+            client = smtplib.SMTP_SSL(smtp.host, smtp.port, timeout=timeout, context=context)
+        else:
+            client = smtplib.SMTP(smtp.host, smtp.port, timeout=timeout)
         if smtp.tls == "starttls":
+            stage = "Включение TLS (STARTTLS)"
             client.starttls(context=context)
         if smtp.username:
+            stage = "Вход в SMTP (AUTH)"
             client.login(smtp.username, smtp.password)
+        stage = "Отправка сообщения"
         client.sendmail(sender, [recipient], payload)
+    except (OSError, UnicodeError) as exc:
+        raise SmtpFailure(f"{stage}: {smtp_error_reason(exc)}") from None
     finally:
-        with suppress(OSError):
-            client.close()
+        if client is not None:
+            with suppress(OSError):
+                client.close()
 
 
 def cycle(db, settings, templates):
@@ -341,6 +382,7 @@ def cycle(db, settings, templates):
         if success:
             LOG.info("UID %s: SMTP принял уведомление.", uid)
         else:
-            LOG.warning("UID %s: SMTP недоступен или отклонил письмо (%s). Повтор запланирован.", uid, error)
+            reason = str(error) if isinstance(error, SmtpFailure) else smtp_error_reason(error)
+            LOG.warning("UID %s: ошибка SMTP. %s. Повтор запланирован.", uid, reason)
             return False
     return ok
