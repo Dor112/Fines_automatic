@@ -14,6 +14,7 @@ username = "fines@example.com"
 password_env = "FINES_SMTP_PASSWORD"
 sender = "fines@example.com"
 recipient = "review@example.com"
+ca_file = ""
 
 [service]
 templates = "templates.json"

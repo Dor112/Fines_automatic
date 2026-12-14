@@ -290,7 +290,14 @@ def scan(client, db, settings, templates):
 
 def smtp_error_reason(exc):
     if isinstance(exc, ssl.SSLCertVerificationError):
-        return "проверка сертификата TLS не прошла. Уточните имя сервера и доверенный сертификат"
+        reason = "проверка сертификата TLS не прошла"
+        code = getattr(exc, "verify_code", None)
+        detail = " ".join(getattr(exc, "verify_message", "").split())[:180].rstrip(".")
+        if code is not None:
+            reason += f" (код {code})"
+        if detail:
+            reason += f" — {detail}"
+        return reason
     if isinstance(exc, ssl.SSLError):
         if getattr(exc, "reason", None) in {"WRONG_VERSION_NUMBER", "UNKNOWN_PROTOCOL"}:
             return "ответ сервера не соответствует TLS. Проверьте сочетание порта и режима защиты"
@@ -317,10 +324,15 @@ def smtp_error_reason(exc):
 
 
 def submit(smtp, timeout, payload, sender, recipient):
+    context = ssl.create_default_context()
+    if smtp.ca_file is not None:
+        try:
+            context.load_verify_locations(cafile=smtp.ca_file)
+        except (OSError, ValueError):
+            raise SmtpFailure("Не удалось загрузить файл доверенных сертификатов SMTP. Проверьте путь и формат PEM") from None
     client = None
     stage = "Подключение"
     try:
-        context = ssl.create_default_context()
         if smtp.tls == "ssl":
             stage = "Подключение с TLS (ssl)"
             client = smtplib.SMTP_SSL(smtp.host, smtp.port, timeout=timeout, context=context)

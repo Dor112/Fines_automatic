@@ -33,6 +33,7 @@ SMTP = (
     ("host", "Сервер", ""), ("port", "Порт", 465), ("tls", "Защита", "ssl"),
     ("username", "Логин", ""), ("password", "Пароль", ""),
     ("sender", "Отправитель", ""), ("recipient", "Получатель", ""),
+    ("ca_file", "Доверенный CA", ""),
 )
 
 
@@ -177,7 +178,19 @@ class Window:
                 entry.bind("<<ComboboxSelected>>", lambda _event: self.tls_port_changed(key, ports))
             else:
                 entry = ttk.Entry(group, textvariable=variable, show="*" if name == "password" else "")
-            entry.grid(row=row, column=1, sticky="ew", pady=2)
+            entry.grid(row=row, column=1, columnspan=1 if name == "ca_file" else 2, sticky="ew", pady=2)
+            if name == "ca_file":
+                ttk.Button(group, text="Файл…", command=self.choose_smtp_ca).grid(
+                    row=row, column=2, padx=(5, 0), sticky="e"
+                )
+
+    def choose_smtp_ca(self):
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Выберите доверенный сертификат SMTP в формате PEM",
+            filetypes=[("Сертификаты PEM", ("*.pem", "*.crt")), ("Все файлы", "*")],
+        )
+        if path:
+            self.values["smtp", "ca_file"].set(path)
 
     def tls_port_changed(self, key, ports):
         port = self.values[key, "port"]

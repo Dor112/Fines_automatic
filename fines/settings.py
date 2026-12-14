@@ -32,6 +32,7 @@ class SmtpSettings:
     password: str
     sender: str
     recipient: str
+    ca_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,9 @@ def from_mapping(path, data, environ, *, require_passwords=True):
     smtp_user = smtp.get("username", "")
     if smtp_user != "":
         smtp_user = word(smtp, "username")
+    smtp_ca_file = smtp.get("ca_file", "")
+    if smtp_ca_file != "":
+        smtp_ca_file = path.parent / word(smtp, "ca_file")
     return Settings(
         ImapSettings(
             word(imap, "host"), port(imap, IMAP_PORTS[imap_tls]), word(imap, "username"),
@@ -119,6 +123,7 @@ def from_mapping(path, data, environ, *, require_passwords=True):
             word(smtp, "host"), port(smtp, SMTP_PORTS[smtp_tls]), smtp_tls, smtp_user,
             secret(smtp, "password_env", "FINES_SMTP_PASSWORD", environ, require_passwords) if smtp_user else "",
             address(smtp, "sender"), address(smtp, "recipient"),
+            smtp_ca_file or None,
         ),
         path.parent / word(service, "database", "state/fines.sqlite3"),
         path.parent / word(service, "templates", "templates.json"),

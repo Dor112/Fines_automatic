@@ -8,7 +8,7 @@ import smtplib
 import ssl
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from fines import __main__ as cli
@@ -126,6 +126,32 @@ class ApplicationTests(unittest.TestCase):
             self.assertIn("Подключение с TLS (ssl)", message)
             self.assertIn("ответ сервера не соответствует TLS", message)
             self.assertNotIn("synthetic server response", message)
+
+    def test_smtp_adds_ca_file_to_verified_starttls_context(self):
+        config_path = Path("settings") / "config.toml"
+        config = settings.from_mapping(config_path, {
+            "imap": {"host": "imap.example.test", "username": "fines@example.test", "folder": "INBOX"},
+            "smtp": {
+                "host": "smtp.example.test", "port": 25, "tls": "starttls", "ca_file": "corporate.pem",
+                "sender": "bot@example.test", "recipient": "team@example.test",
+            },
+        }, {"FINES_IMAP_PASSWORD": "test"})
+        context = ssl.create_default_context()
+        client = Mock()
+        certificate_error = ssl.SSLCertVerificationError("certificate rejected")
+        certificate_error.verify_code = 62
+        certificate_error.verify_message = "Hostname mismatch"
+        client.starttls.side_effect = certificate_error
+        with (patch.object(mail.ssl, "create_default_context", return_value=context),
+              patch.object(context, "load_verify_locations") as load_ca,
+              patch.object(mail.smtplib, "SMTP", return_value=client)):
+            with self.assertRaisesRegex(mail.SmtpFailure, "62.*Hostname mismatch"):
+                mail.submit(config.smtp, 10, b"notice", config.smtp.sender, config.smtp.recipient)
+            load_ca.assert_called_once_with(cafile=config_path.parent / "corporate.pem")
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        client.starttls.assert_called_once_with(context=context)
+        client.sendmail.assert_not_called()
 
     def test_imap_error_journal_identifies_step_without_echoing_secrets(self):
         server = FakeImap({})
