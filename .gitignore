@@ -1,5 +1,6 @@
 /.idea/
 /.venv/
+/.venv-build/
 /config.toml
 /state/
 __pycache__/

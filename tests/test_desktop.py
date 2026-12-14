@@ -7,6 +7,21 @@ from fines import settings
 
 
 class DesktopTests(unittest.TestCase):
+    def test_portable_zip_only_contains_the_executable(self):
+        from build_exe import package_portable
+        from zipfile import ZipFile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "config.toml").write_text("private")
+            (folder / "state.sqlite3").touch()
+            exe = folder / "Fines.exe"
+            exe.write_bytes(b"test build")
+            package_portable(exe)
+            with ZipFile(folder / "Fines-Windows.zip") as archive:
+                self.assertEqual(archive.namelist(), ["Fines.exe"])
+                self.assertEqual(archive.read("Fines.exe"), exe.read_bytes())
+
     def test_external_config_and_project_dist(self):
         from desktop import default_config
 

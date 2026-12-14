@@ -6,7 +6,6 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-from fines import settings
 from fines.checker import load_references
 
 
@@ -28,7 +27,7 @@ def self_test():
 
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "config.toml"
-        load_references(settings.template_path(path, {}))
+        load_references(Path(__file__).resolve().with_name("templates.json"))
         root = tk.Tk()
         root.withdraw()
         try:
