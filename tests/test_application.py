@@ -5,6 +5,7 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from io import BytesIO, StringIO
 from pathlib import Path
+from types import SimpleNamespace
 import smtplib
 import ssl
 import tempfile
@@ -19,9 +20,18 @@ from fines.docx import read_docx
 from fines.settings import ImapSettings, Settings, SmtpSettings
 
 
-def document(variable, fixed="фиксированная часть", yellow=False, table="", *, numbering_start=None):
+def document(variable, fixed="фиксированная часть", yellow=False, table="", *, numbering_start=None,
+             address="", intro_bank="", role="Кредитная организация"):
+    header = ""
+    if address:
+        marked = '<w:rPr><w:highlight w:val="yellow"/></w:rPr>' if yellow else ""
+        header = f"""<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Уведомление</w:t></w:r></w:p></w:tc><w:tc>
+        <w:p><w:r>{marked}<w:t>{address}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+        <w:p><w:r><w:t>АО «НСПК» уведомляет </w:t></w:r>
+        <w:r>{marked}<w:t>{intro_bank or address}</w:t></w:r>
+        <w:r><w:t> (далее – {role}) о следующем.</w:t></w:r></w:p>"""
     xml = f"""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-    <w:body><w:p>
+    <w:body>{header}<w:p>
     <w:r><w:t>Банк </w:t></w:r>
     <w:r>{'<w:rPr><w:highlight w:val="yellow"/></w:rPr>' if yellow else ''}<w:t>{variable}</w:t></w:r>
     <w:r><w:t>, {fixed}.</w:t></w:r>
@@ -64,11 +74,15 @@ def table_document(data_rows, *, masked=False, columns=("Платежная си
     return document("Банк", yellow=True, table=f"<w:tbl>{body}</w:tbl>")
 
 
-def wire(attachment):
+def fine(*args, **kwargs):
+    return document(*args, address="АО «Банк Пример»", **kwargs)
+
+
+def wire(attachment, subject="Уведомление. Перерасчет МПС - Банк Пример"):
     message = EmailMessage(policy=policy.SMTP)
     message["From"] = "origin@example.net"
     message["To"] = "fines@example.net"
-    message["Subject"] = "Уведомление"
+    message["Subject"] = subject
     message["Date"] = "Mon, 30 Nov 2026 12:00:00 +0300"
     message.set_content("Во вложении документ.")
     message.add_attachment(attachment, maintype="application", subtype="octet-stream", filename="test.docx")
@@ -120,9 +134,34 @@ class FakeImap:
         return "BYE", []
 
 
+class FieldEditingTests(unittest.TestCase):
+    def test_shortcuts_work_in_both_layouts_and_stop_duplicate_paste(self):
+        try:
+            from fines import gui
+        except ImportError as exc:
+            if exc.name not in ("tkinter", "_tkinter"):
+                raise
+            self.skipTest("Tk is unavailable")
+
+        with patch.object(gui.os, "name", "nt"):
+            for key, symbol, action in (
+                (86, "v", "<<Paste>>"), (86, "Cyrillic_em", "<<Paste>>"), (86, "??", "<<Paste>>"),
+                (65, "a", "<<SelectAll>>"), (65, "Cyrillic_ef", "<<SelectAll>>"),
+            ):
+                with self.subTest(symbol=symbol):
+                    event = SimpleNamespace(widget=Mock(), keycode=key, keysym=symbol, state=4)
+                    self.assertEqual(gui.field_shortcut(event), "break")
+                    event.widget.event_generate.assert_called_once_with(action)
+
+            for key, symbol, state in ((67, "c", 4), (86, "v", 0x20004)):
+                event = SimpleNamespace(widget=Mock(), keycode=key, keysym=symbol, state=state)
+                self.assertIsNone(gui.field_shortcut(event))
+                event.widget.event_generate.assert_not_called()
+
+
 class ApplicationTests(unittest.TestCase):
     def setUp(self):
-        self.references = {"opkc-mcc": read_docx(document("Образец", yellow=True), masks=True)}
+        self.references = {"opkc-mcc": read_docx(fine("Образец", yellow=True), masks=True)}
 
     def mail_config(self, tmp, folder="Штрафы"):
         return Settings(
@@ -137,6 +176,98 @@ class ApplicationTests(unittest.TestCase):
                 self.mail_config(".", name)
         for name in ("штрафы", "INBOX/Штрафы", "INBOX.Штрафы", "Входящие/ШТРАФЫ"):
             self.assertEqual(self.mail_config(".", name).imap.folder, name)
+
+    def test_recheck_includes_archive_and_updates_previous_results_only_once(self):
+        good = wire(fine("Банк"))
+        bad = wire(fine("Банк", "ошибка"))
+        server = FakeImap({2: bad})
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.mail_config(tmp, "INBOX/Штрафы")
+            with (state.open_db(config.database) as db,
+                  patch.object(mail.imaplib, "IMAP4_SSL", return_value=server),
+                  patch.object(mail, "submit") as send):
+                self.assertTrue(mail.cycle(db, config, self.references))
+                server.messages[5] = bad
+                self.assertTrue(mail.cycle(db, config, self.references))
+                server.messages[6] = send.call_args.args[2]  # An earlier report in the folder
+                server.messages[5] = good
+                server.messages[9] = good
+                self.assertTrue(mail.cycle(db, config, self.references, recheck_all=True))
+                self.assertEqual(send.call_count, 2)
+                summary = BytesParser(policy=policy.default).parsebytes(send.call_args.args[2])
+                self.assertIn("проверено 3, требуют проверки 1", str(summary["Subject"]))
+                self.assertIn("Повторная проверка", summary.get_content())
+                self.assertNotIn("UID 6", summary.get_content())
+                self.assertEqual([(u, op) for u, op, _ in server.marked],
+                                 [(5, "+FLAGS.SILENT"), (2, "+FLAGS.SILENT"), (5, "-FLAGS.SILENT")])
+                self.assertEqual([tuple(row) for row in db.execute("SELECT uid,status FROM mail ORDER BY uid")],
+                                 [(2, "review"), (5, "ok"), (6, "ignored"), (9, "ok")])
+                self.assertTrue(mail.cycle(db, config, self.references))
+                self.assertEqual(send.call_count, 2)
+                server.messages[12] = good
+                self.assertTrue(mail.cycle(db, config, self.references))
+                self.assertEqual(server.fetched, [5, 2, 5, 6, 9, 12])
+                self.assertEqual(server.selected, [mail.mailbox_name(config.imap.folder)] * 5)
+                self.assertEqual(send.call_count, 3)
+
+    def test_recheck_first_run_and_smtp_retry_have_distinct_report_ids(self):
+        server = FakeImap({4: wire(fine("Банк"))})
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.mail_config(tmp)
+            with (state.open_db(config.database) as db,
+                  patch.object(mail.imaplib, "IMAP4_SSL", return_value=server),
+                  patch.object(mail, "submit") as send,
+                  patch.object(state.time, "time", return_value=1_700_000_000) as now):
+                self.assertTrue(mail.cycle(db, config, self.references, recheck_all=True))
+                first = BytesParser(policy=policy.default).parsebytes(send.call_args.args[2])
+                send.side_effect = mail.SmtpFailure("test")
+                with self.assertLogs("fines.mail", level="WARNING"):
+                    self.assertFalse(mail.cycle(db, config, self.references, recheck_all=True))
+                pending = send.call_args.args[2]
+                second = BytesParser(policy=policy.default).parsebytes(pending)
+                self.assertNotEqual(first["Message-ID"], second["Message-ID"])
+                self.assertTrue(mail.cycle(db, config, self.references))
+                self.assertEqual(send.call_count, 2)
+                send.side_effect = None
+                now.return_value += 61
+                self.assertTrue(mail.cycle(db, config, self.references))
+                self.assertEqual(send.call_count, 3)
+                self.assertEqual(send.call_args.args[2], pending)
+                self.assertEqual(server.fetched, [4, 4])
+
+    def test_recheck_failure_does_not_publish_partial_results_or_rewind_progress(self):
+        server = FakeImap({1: wire(fine("Банк")), 7: wire(fine("Банк"))})
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.mail_config(tmp)
+            with (state.open_db(config.database) as db,
+                  patch.object(mail.imaplib, "IMAP4_SSL", return_value=server),
+                  patch.object(mail, "submit") as send):
+                self.assertTrue(mail.cycle(db, config, self.references))
+                with (patch.object(mail, "fetch_body", side_effect=[server.messages[1], mail.ImapFailure("test")]),
+                      self.assertLogs("fines.mail", level="ERROR")):
+                    self.assertFalse(mail.cycle(db, config, self.references, recheck_all=True))
+                self.assertTrue(mail.cycle(db, config, self.references))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM mail").fetchone()[0], 0)
+                server.messages.clear()
+                self.assertTrue(mail.cycle(db, config, self.references, recheck_all=True))
+                self.assertEqual(db.execute("SELECT last_uid FROM folder_progress").fetchone()[0], 7)
+                send.assert_not_called()
+
+    def test_gui_passes_full_scan_only_to_first_poll(self):
+        try:
+            from fines import gui
+        except ImportError as exc:
+            if exc.name not in ("tkinter", "_tkinter"):
+                raise
+            self.skipTest("Tk is unavailable")
+        window = Mock()
+        window.stop_requested.is_set.side_effect = [False, False, True]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.mail_config(tmp)
+            with (patch.object(gui, "load_references", return_value=self.references),
+                  patch.object(gui, "cycle", side_effect=[False, True]) as cycle):
+                gui.Window.run(window, config, once=False, recheck_all=True)
+                self.assertEqual([call.kwargs["recheck_all"] for call in cycle.call_args_list], [True, False])
 
     def test_skip_archive_and_legacy_queue_then_send_one_report(self):
         server = FakeImap(dict.fromkeys(range(1, 451), b"archive"))
@@ -160,7 +291,7 @@ class ApplicationTests(unittest.TestCase):
                     self.assertTrue(mail.cycle(db, config, self.references))
                     send.assert_not_called()
                     self.assertEqual(server.marked, [])
-                    server.messages.update(dict.fromkeys(range(451, 461), wire(document("Банк"))))
+                    server.messages.update(dict.fromkeys(range(451, 461), wire(fine("Банк"))))
                     self.assertTrue(mail.cycle(db, config, self.references))
                     self.assertTrue(mail.cycle(db, config, self.references))
                     send.assert_called_once()
@@ -179,12 +310,12 @@ class ApplicationTests(unittest.TestCase):
             config = self.mail_config(tmp)
             with state.open_db(config.database) as db:
                 mail.scan(server, db, config, self.references)
-                server.messages[1] = wire(document("Банк"))
+                server.messages[1] = wire(fine("Банк"))
                 mail.scan(server, db, config, self.references)
                 server.validity = b"29"
                 server.messages[2] = b"archive"
                 mail.scan(server, db, config, self.references)
-                server.messages[3] = wire(document("Банк"))
+                server.messages[3] = wire(fine("Банк"))
                 mail.scan(server, db, config, self.references)
                 self.assertEqual(server.fetched, [1, 3])
 
@@ -197,7 +328,7 @@ class ApplicationTests(unittest.TestCase):
                   patch.object(mail, "submit") as send,
                   patch.object(state.time, "time", return_value=1_700_000_000) as now):
                 self.assertTrue(mail.cycle(db, config, self.references))
-                server.messages[1] = wire(document("Банк"))
+                server.messages[1] = wire(fine("Банк"))
                 send.side_effect = mail.SmtpFailure("test")
                 with self.assertLogs("fines.mail", level="WARNING"):
                     self.assertFalse(mail.cycle(db, config, self.references))
@@ -227,7 +358,7 @@ class ApplicationTests(unittest.TestCase):
                   patch.object(mail.imaplib, "IMAP4_SSL", return_value=server),
                   patch.object(mail, "submit") as send):
                 self.assertTrue(mail.cycle(db, config, self.references))
-                raw = wire(document("Банк"))
+                raw = wire(fine("Банк"))
                 server.messages.update({1: raw, 2: raw})
                 with (patch.object(mail, "fetch_body", side_effect=[raw, mail.ImapFailure("test")]),
                       self.assertLogs("fines.mail", level="ERROR")):
@@ -255,7 +386,7 @@ class ApplicationTests(unittest.TestCase):
                   patch.object(mail.smtplib, "SMTP_SSL", side_effect=error),
                   self.assertLogs("fines.mail", level="WARNING") as logs):
                 self.assertTrue(mail.cycle(db, config, self.references))
-                server.messages[2] = wire(document("Банк"))
+                server.messages[2] = wire(fine("Банк"))
                 self.assertFalse(mail.cycle(db, config, self.references))
                 status = db.execute("SELECT attempts, (SELECT COUNT(*) FROM report_items) FROM mail").fetchone()
                 self.assertEqual(tuple(status), (1, 1))
@@ -361,13 +492,74 @@ class ApplicationTests(unittest.TestCase):
                 sign_in.assert_not_called()
 
     def test_compare_according_to_reference(self):
-        good = check_document(document("Другое наименование"), self.references)
+        good = check_document(fine("Другое наименование"), self.references)
         self.assertTrue(good.ok)
-        changed = check_document(document("Банк", "исправленная часть", yellow=True), self.references)
+        changed = check_document(fine("Банк", "исправленная часть", yellow=True), self.references)
         self.assertFalse(changed.ok)
         self.assertIn("исправленная часть", changed.reason)
-        self.assertFalse(check_document(document(""), self.references).ok)
+        self.assertFalse(check_document(fine(""), self.references).ok)
         self.assertFalse(check_document(b"not a Word file", self.references).ok)
+
+    def test_mail_bank_variants_and_system_are_checked_against_docx(self):
+        cases = (
+            ("opkc-mcc", "Перерасчет МПС - РНКО ПЛАТЕЖНЫЙ ЦЕНТР (ООО)", "РНКО «Платежный Центр» (ООО)"),
+            ("mir-mcc", "Перерасчёт - МИР - Банк Русский Стандарт", "АО «Банк Русский Стандарт»"),
+            ("mir-mcc", "ПерерасчетМИР – Банк Хлынов", "АО КБ «Хлынов»"),
+            ("opkc-sp", "Перерасчет - МПС — Альфа-Банк", "АО «АЛЬФА-БАНК»"),
+        )
+        for kind, title, address in cases:
+            with self.subTest(title=title):
+                role = "Эквайрер" if kind == "mir-mcc" else "Кредитная организация"
+                template = document("Шаблон", yellow=True, address="Банк", role=role)
+                templates = {kind: read_docx(template, masks=True)}
+                data = document("Значение", address=address, role=role)
+                subject = "FW: Согласование. Исходящий. " + title + " (ООО «Тест», 123456)"
+                result = mail.inspect_message(wire(data, subject), templates).result
+                self.assertTrue(result.ok, result.reason)
+
+    def test_subject_differences_are_independent_and_do_not_hide_template_errors(self):
+        data = fine("Значение")
+        self.assertTrue(check_document(data, self.references).ok)
+        for subject, expected, absent in (
+            ("МИР - Банк Пример", "Платёжная система не совпадает", "Банк не совпадает"),
+            ("МПС - Банк Пример Плюс (Банк Пример, 123)", "Банк не совпадает", "Платёжная система"),
+            ("МПС - Банк (Пример, 123)", "не удалось определить название банка", "Банк не совпадает"),
+            ("Письмо без темы", "не удалось однозначно определить", "Банк не совпадает"),
+            ("МИР - МПС - Пример", "не удалось однозначно определить", "Банк не совпадает"),
+        ):
+            with self.subTest(subject=subject):
+                result = mail.inspect_message(wire(data, subject), self.references).result
+                self.assertFalse(result.ok)
+                self.assertIn(expected, result.reason)
+                self.assertNotIn(absent, result.reason)
+        data = fine("Значение", fixed="изменение")
+        result = mail.inspect_message(wire(data, "МИР - Сбербанк"), self.references).result
+        self.assertFalse(result.ok)
+        for detail in ("МИР", "МПС", "Сбербанк", "Банк Пример", "изменение"):
+            self.assertIn(detail, result.reason)
+
+    def test_bank_in_first_paragraph_must_agree_with_address(self):
+        data = fine("Значение", intro_bank="ПАО Другой")
+        result = mail.inspect_message(wire(data), self.references).result
+        self.assertFalse(result.ok)
+        self.assertIn("Банки в DOCX различаются", result.reason)
+
+    def test_outlook_msg_uses_the_same_subject_check(self):
+        from fines.msg import read_message
+        folder = "__attach_version1.0_#00000000"
+        streams = {
+            ("__substg1.0_0037001F",): "МПС - Банк Другой".encode("utf-16-le"),
+            (folder, "__substg1.0_3707001F"): "test.docx".encode("utf-16-le"),
+            (folder, "__substg1.0_37010102"): fine("Значение"),
+        }
+        msg = Mock()
+        msg.listdir.return_value = [[folder]]
+        msg.exists.side_effect = lambda path: tuple(path) in streams
+        msg.openstream.side_effect = lambda path: BytesIO(streams[tuple(path)])
+        inspection = read_message(msg, self.references)
+        self.assertEqual(inspection.docx_names, ("test.docx",))
+        self.assertFalse(inspection.result.ok)
+        self.assertIn("Банк не совпадает", inspection.result.reason)
 
     def test_mcc_address_keeps_all_three_values_and_checks_table_structure(self):
         def address(lines, *, masked=False, properties=""):
@@ -465,7 +657,7 @@ class ApplicationTests(unittest.TestCase):
     def test_check_uses_the_chosen_docx(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Документ Word.docx"
-            path.write_bytes(document("Новое название"))
+            path.write_bytes(fine("Новое название"))
             with (patch.object(cli, "choose_file", return_value=path) as chooser,
                   patch.object(cli, "load_references", return_value=self.references),
                   redirect_stdout(StringIO()) as output):
@@ -483,17 +675,17 @@ class ApplicationTests(unittest.TestCase):
     def test_check_mail_uses_chosen_eml_and_previews_both_outcomes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Входящее письмо.eml"
-            path.write_bytes(wire(document("Новое название")))
+            path.write_bytes(wire(fine("Новое название")))
             with (patch.object(cli, "choose_file", return_value=path) as chooser,
                   patch.object(cli, "load_references", return_value=self.references),
                   patch.object(cli, "cycle", side_effect=AssertionError("Unexpected mail access")),
                   redirect_stdout(StringIO()) as successful):
                 self.assertEqual(cli.main(["check-mail"]), 0)
-            self.assertEqual(chooser.call_args.kwargs["filetype"], ("Письма EML", "*.eml"))
+            self.assertEqual(chooser.call_args.kwargs["filetype"][1], ("*.eml", "*.msg"))
             for snippet in ("[ПРОВЕРЕНО] Уведомление", "origin@example.net", "30 Nov 2026", "test.docx"):
                 self.assertIn(snippet, successful.getvalue())
 
-            path.write_bytes(wire(document("Новое название", "исправленная часть")))
+            path.write_bytes(wire(fine("Новое название", "исправленная часть")))
             with (patch.object(cli, "choose_file", side_effect=AssertionError("Unexpected dialog")),
                   patch.object(cli, "load_references", return_value=self.references),
                   redirect_stdout(StringIO()) as review):
@@ -509,8 +701,8 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn("Выбор письма отменён", output.getvalue())
 
     def test_both_results_loop_filter_and_retry(self):
-        good = wire(document("Новое название"))
-        bad = wire(document("Другое название", "исправленная часть"))
+        good = wire(fine("Новое название"))
+        bad = wire(fine("Другое название", "исправленная часть"))
         smtp = SmtpSettings("smtp.example.net", 465, "ssl", "", "", "bot@example.net", "team@example.net")
         server = FakeImap({})
         sent = []

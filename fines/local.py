@@ -5,7 +5,10 @@ import re
 from .checker import check_document
 from .docx import MAX_DOCX
 from .mail import inspect_message, report_entry
+from .msg import inspect_msg
 from .settings import DEFAULT_MAX_MAIL_BYTES
+
+MAIL_FILETYPE = ("Письма EML и MSG", ("*.eml", "*.msg"))
 
 
 def display_line(value):
@@ -24,14 +27,15 @@ def document_report(path, templates):
 
 
 def mail_report(path, templates):
-    if path.suffix.casefold() != ".eml":
-        raise ValueError("Для ручной проверки выберите письмо в формате EML.")
+    extension = path.suffix.casefold()
+    if extension not in (".eml", ".msg"):
+        raise ValueError("Для ручной проверки выберите письмо в формате EML или MSG.")
     with path.open("rb") as file:
         raw = file.read(DEFAULT_MAX_MAIL_BYTES + 1)
     if len(raw) > DEFAULT_MAX_MAIL_BYTES:
         size = DEFAULT_MAX_MAIL_BYTES // (1024 * 1024)
         raise ValueError(f"Файл письма превышает лимит {size} МиБ для ручной проверки.")
-    inspected = inspect_message(raw, templates)
+    inspected = inspect_msg(raw, templates) if extension == ".msg" else inspect_message(raw, templates)
     result = inspected.result
     filenames = ", ".join(display_line(name) for name in inspected.docx_names)
     return result.ok, "\n".join((

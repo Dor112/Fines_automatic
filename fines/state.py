@@ -1,8 +1,20 @@
 """SQLite progress and an outbox shared by subsequent polls."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import sqlite3
 import time
+
+from .checker import Result
+
+
+@dataclass(frozen=True)
+class CheckedMail:
+    uid: int
+    status: str
+    subject: str = ""
+    documents: str = ""
+    result: Result | None = None
 
 
 SCHEMA = """
@@ -11,7 +23,7 @@ CREATE TABLE IF NOT EXISTS mail (
     validity INTEGER NOT NULL,
     uid INTEGER NOT NULL,
     status TEXT NOT NULL,
-    needs_mark INTEGER NOT NULL,
+    needs_mark INTEGER NOT NULL, -- 1 adds the review flag, -1 removes it, 0 needs no change
     outgoing BLOB,
     sender TEXT,
     recipient TEXT,
@@ -37,6 +49,7 @@ CREATE TABLE IF NOT EXISTS report_items (
     kind TEXT,
     reason TEXT NOT NULL,
     created_at INTEGER NOT NULL,
+    recheck_id TEXT,
     PRIMARY KEY (mailbox, validity, uid)
 );
 """
@@ -50,6 +63,11 @@ def open_db(path):
     try:
         connection.execute("PRAGMA secure_delete=ON")
         connection.executescript(SCHEMA)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(report_items)")}
+            if "recheck_id" not in columns:
+                connection.execute("ALTER TABLE report_items ADD COLUMN recheck_id TEXT")
         yield connection
     finally:
         connection.close()
@@ -71,34 +89,54 @@ def initialize(db, mailbox, validity, boundary):
         )
 
 
-def record(db, mailbox, validity, uid, status, *, subject=None, documents="", result=None, smtp=None):
-    """Commit the cursor and the report entry together, including during a partial scan."""
+def record(db, mailbox, validity, smtp, messages, *, recheck_id=None):
+    """Commit one new message or an entire completed recheck, without rewinding the cursor."""
+    scope = (mailbox, validity)
     with db:
-        inserted = db.execute(
-            """INSERT OR IGNORE INTO mail
-            (mailbox, validity, uid, status, needs_mark, sender, recipient)
-            VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (mailbox, validity, uid, status, status == "review",
-             smtp.sender if smtp else None, smtp.recipient if smtp else None),
-        )
-        if inserted.rowcount and result is not None:
+        if recheck_id:
             db.execute(
-                """INSERT INTO report_items (mailbox, validity, uid, subject, documents, kind, reason, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (mailbox, validity, uid, subject, documents, result.kind, result.reason, int(time.time())),
+                "INSERT OR IGNORE INTO folder_progress VALUES (?, ?, 0, 0)", scope,
+            )
+        for item in messages:
+            key = (*scope, item.uid)
+            result = item.result
+            changed = db.execute(
+                """INSERT INTO mail (mailbox, validity, uid, status, needs_mark, sender, recipient)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mailbox, validity, uid) DO UPDATE SET
+                    status=excluded.status, sender=excluded.sender, recipient=excluded.recipient,
+                    attempts=0, next_attempt=0, sent_at=NULL,
+                    needs_mark=CASE WHEN excluded.status='ok' AND (mail.status='review' OR mail.needs_mark=-1)
+                                    THEN -1 ELSE excluded.needs_mark END
+                WHERE ? IS NOT NULL""",
+                (*key, item.status, item.status == "review", smtp.sender if result else None,
+                 smtp.recipient if result else None, recheck_id),
+            )
+            if not changed.rowcount:
+                continue
+            if result is None:
+                db.execute("DELETE FROM report_items WHERE mailbox=? AND validity=? AND uid=?", key)
+                continue
+            db.execute(
+                """INSERT OR REPLACE INTO report_items
+                (mailbox, validity, uid, subject, documents, kind, reason, created_at, recheck_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (*key, item.subject, item.documents, result.kind, result.reason, int(time.time()), recheck_id),
             )
         db.execute(
             """UPDATE folder_progress SET last_uid=MAX(last_uid, ?)
             WHERE mailbox=? AND validity=?""",
-            (uid, mailbox, validity),
+            (max((item.uid for item in messages), default=0), *scope),
         )
 
 
-def marks(db, mailbox, validity):
-    return [row["uid"] for row in db.execute(
-        """SELECT uid FROM mail JOIN folder_progress USING (mailbox, validity)
-        WHERE mailbox=? AND validity=? AND uid>initial_uid AND needs_mark=1 ORDER BY uid""",
-        (mailbox, validity),
+def marks(db, mailbox, validity, recheck_id=None):
+    return [(row["uid"], row["needs_mark"]) for row in db.execute(
+        """SELECT uid, needs_mark FROM mail JOIN folder_progress USING (mailbox, validity)
+        LEFT JOIN report_items USING (mailbox, validity, uid)
+        WHERE mailbox=? AND validity=? AND needs_mark<>0 AND (uid>initial_uid OR recheck_id IS NOT NULL)
+        AND (? IS NULL OR recheck_id=?) ORDER BY uid""",
+        (mailbox, validity, recheck_id, recheck_id),
     )]
 
 
@@ -110,16 +148,17 @@ def marked(db, mailbox, validity, uid):
         )
 
 
-def deliver_report(db, mailbox, validity, smtp, send):
+def deliver_report(db, mailbox, validity, smtp, send, *, recheck_id=None):
     """Send one summary, merging new results into a pending retry for this destination."""
     with db:
         db.execute("BEGIN IMMEDIATE")
         now = int(time.time())
         items = db.execute(
-            """SELECT uid, status, subject, documents, kind, reason, created_at, attempts, next_attempt
+            """SELECT uid, status, subject, documents, kind, reason, created_at, attempts, next_attempt, recheck_id
             FROM report_items JOIN mail USING (mailbox, validity, uid)
-            WHERE mailbox=? AND validity=? AND sender=? AND recipient=? ORDER BY uid""",
-            (mailbox, validity, smtp.sender, smtp.recipient),
+            WHERE mailbox=? AND validity=? AND sender=? AND recipient=?
+              AND (? IS NULL OR recheck_id=?) ORDER BY uid""",
+            (mailbox, validity, smtp.sender, smtp.recipient, recheck_id, recheck_id),
         ).fetchall()
         if not items or max(row["next_attempt"] for row in items) > now:
             return None

@@ -5,6 +5,7 @@ from pathlib import Path
 import json
 
 from .docx import MAX_DOCX, DocxError, Entry, read_docx
+from .subject import subject_issues
 
 KINDS = {
     "opkc-mcc": "ОПКЦ · неверный МСС",
@@ -285,7 +286,7 @@ def fixed_text(entries):
     )
 
 
-def check_document(data, templates):
+def check_document(data, templates, *, subject=None):
     try:
         actual = normalize_vertical_merges(read_docx(data))
     except DocxError as exc:
@@ -300,9 +301,21 @@ def check_document(data, templates):
             reference = align_mcc_address(reference, actual)
             received = align_mcc_decisions(reference, actual)
         differences[name] = difference(reference, received)
+
+    def result_for(name):
+        problems = subject_issues(subject, actual, name) if subject is not None else []
+        if differences[name]:
+            problems.append(differences[name])
+        if problems:
+            return Result(False, KINDS[name], "\n".join(problems))
+        message = "Постоянный текст и структура совпадают с эталоном."
+        if subject is not None:
+            message += " Банк и платёжная система в теме совпадают с документом."
+        return Result(True, KINDS[name], message)
+
     matches = [name for name, reason in differences.items() if not reason]
     if len(matches) == 1:
-        return Result(True, KINDS[matches[0]], "Постоянный текст и структура совпадают с эталоном.")
+        return result_for(matches[0])
     if matches:
         names = ", ".join(KINDS[name] for name in matches)
         return Result(False, None, f"Подходят несколько шаблонов ({names}).")
@@ -313,7 +326,6 @@ def check_document(data, templates):
     best = max(counts.values())
     candidates = [name for name, score in counts.items() if score == best]
     if best and len(candidates) == 1:
-        name = candidates[0]
-        return Result(False, KINDS[name], differences[name])
+        return result_for(candidates[0])
     details = "\n".join(f"• {KINDS[name]} — {differences[name]}" for name in candidates)
     return Result(False, None, f"Вид уведомления неоднозначен.\n{details}")

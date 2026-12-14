@@ -16,7 +16,7 @@ import tomllib
 
 from . import settings, state
 from .checker import load_references
-from .local import document_report, mail_report
+from .local import MAIL_FILETYPE, document_report, mail_report
 from .mail import cycle
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -65,6 +65,39 @@ def write_config(path, data):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def field_shortcut(event):
+    # Tk's default Ctrl+V binding depends on the layout. Windows VK codes do not.
+    if event.state & (0x0008 | 0x20000):  # Leave AltGr combinations to the keyboard.
+        return
+    key = event.keysym.casefold()
+    if os.name == "nt":
+        key = {ord("V"): "v", ord("A"): "a"}.get(event.keycode, key)
+    if key in ("v", "cyrillic_em", "м"):
+        event.widget.event_generate("<<Paste>>")
+    elif key in ("a", "cyrillic_ef", "ф"):
+        event.widget.event_generate("<<SelectAll>>")
+    else:
+        return
+    return "break"  # Do not also run the class binding for the same keystroke.
+
+
+def enable_field_editing(entry):
+    menu = tk.Menu(entry, tearoff=False)
+    menu.add_command(label="Вставить", accelerator="Ctrl+V", command=lambda: entry.event_generate("<<Paste>>"))
+    menu.add_command(label="Выделить всё", accelerator="Ctrl+A", command=lambda: entry.event_generate("<<SelectAll>>"))
+
+    def popup(event):
+        entry.focus_set()
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    entry.bind("<Control-KeyPress>", field_shortcut)
+    entry.bind("<Button-3>", popup)
 
 
 class JournalHandler(logging.Handler):
@@ -142,7 +175,9 @@ class Window:
         ttk.Label(options, text="Опрос каждые, сек.").pack(side="left")
         saved_service = settings.section(self.saved, "service")
         self.interval = tk.StringVar(value=saved_service.get("poll_seconds", 60))
-        ttk.Entry(options, textvariable=self.interval, width=7).pack(side="left", padx=(8, 12))
+        interval = ttk.Entry(options, textvariable=self.interval, width=7)
+        enable_field_editing(interval)
+        interval.pack(side="left", padx=(8, 12))
         ttk.Button(options, text="Сохранить настройки", command=self.save).pack(side="right")
 
         actions = ttk.Frame(panel)
@@ -156,8 +191,13 @@ class Window:
         self.stop_button.pack(side="left")
         self.status = tk.StringVar(value="Опрос остановлен")
         ttk.Label(actions, textvariable=self.status, style="Muted.TLabel").pack(side="right")
-        ttk.Label(panel, text="Только новые письма в «Штрафах». Первый запуск пропускает архив. Один отчёт за цикл.",
-                  style="Muted.TLabel").pack(anchor="w", pady=(4, 8))
+        scope = ttk.Frame(panel)
+        scope.pack(fill="x", pady=(4, 8))
+        self.recheck_all = tk.BooleanVar(value=False)
+        self.recheck_box = ttk.Checkbutton(scope, text="Перепроверить всю папку один раз",
+                                           variable=self.recheck_all)
+        self.recheck_box.pack(side="left")
+        ttk.Label(scope, text="Без галочки — только новые письма.", style="Muted.TLabel").pack(side="left", padx=12)
         ttk.Label(panel, text="Журнал", style="Section.TLabel").pack(anchor="w")
         self.journal = self.text_area(panel, height=4)
 
@@ -180,6 +220,8 @@ class Window:
                 entry = ttk.Combobox(group, values=("Штрафы", "INBOX/Штрафы", "INBOX.Штрафы"), textvariable=variable)
             else:
                 entry = ttk.Entry(group, textvariable=variable, show="*" if name == "password" else "")
+            if name != "tls":
+                enable_field_editing(entry)
             entry.grid(row=row, column=1, columnspan=1 if name == "ca_file" else 2, sticky="ew", pady=2)
             if name == "ca_file":
                 ttk.Button(group, text="Файл…", command=self.choose_smtp_ca).grid(
@@ -207,7 +249,7 @@ class Window:
         buttons.pack(fill="x", pady=(0, 10))
         ttk.Button(buttons, text="Выбрать DOCX", style="Accent.TButton",
                    command=lambda: self.check_file(is_mail=False)).pack(side="left")
-        ttk.Button(buttons, text="Выбрать EML", command=lambda: self.check_file(is_mail=True)).pack(
+        ttk.Button(buttons, text="Выбрать EML или MSG", command=lambda: self.check_file(is_mail=True)).pack(
             side="left", padx=8
         )
         self.file_status = tk.StringVar(value="Файл не выбран")
@@ -280,7 +322,7 @@ class Window:
         self.write_text(self.journal, "Настройки сохранены. Пароли остаются в текущем окне.\n", append=True)
 
     def check_file(self, *, is_mail):
-        filetype = ("Письма EML", "*.eml") if is_mail else ("Документы Word", "*.docx")
+        filetype = MAIL_FILETYPE if is_mail else ("Документы Word", "*.docx")
         selected = filedialog.askopenfilename(
             parent=self.root, title="Выберите файл для сверки", filetypes=[filetype]
         )
@@ -309,11 +351,14 @@ class Window:
         self.running = True
         self.start_button.state(["disabled"])
         self.once_button.state(["disabled"])
+        recheck_all = self.recheck_all.get()
+        self.recheck_all.set(False)
+        self.recheck_box.state(["disabled"])
         self.stop_button.state(["!disabled"])
-        self.status.set("Опрос выполняется")
-        Thread(target=self.run, args=(config, once), name="fines-mail", daemon=True).start()
+        self.status.set("Перепроверка папки" if recheck_all else "Опрос выполняется")
+        Thread(target=self.run, args=(config, once, recheck_all), name="fines-mail", daemon=True).start()
 
-    def run(self, config, once):
+    def run(self, config, once, recheck_all=False):
         logger = logging.getLogger("fines")
         previous = logger.level
         handler = JournalHandler(self.events)
@@ -324,8 +369,11 @@ class Window:
             templates = load_references(config.templates)
             with state.open_db(config.database) as db:
                 while not self.stop_requested.is_set():
-                    logger.info("Опрос папки IMAP «%s» начат.", config.imap.folder)
-                    ok = cycle(db, config, templates)
+                    logger.info("%s папки IMAP «%s».", "Перепроверка" if recheck_all else "Опрос", config.imap.folder)
+                    ok = cycle(db, config, templates, recheck_all=recheck_all)
+                    if recheck_all and not once:
+                        self.events.put(("status", "Опрос выполняется"))
+                    recheck_all = False
                     logger.info("Цикл завершён%s.", "" if ok else " с ошибкой")
                     if once:
                         outcome = "Цикл завершён" if ok else "Ошибка опроса"
@@ -359,6 +407,9 @@ class Window:
                 break
             if kind == "log":
                 self.write_text(self.journal, value + "\n", append=True)
+            elif kind == "status":
+                if not self.stop_requested.is_set():
+                    self.status.set(value)
             else:
                 self.running = False
                 if self.closing:
@@ -366,6 +417,7 @@ class Window:
                     return
                 self.start_button.state(["!disabled"])
                 self.once_button.state(["!disabled"])
+                self.recheck_box.state(["!disabled"])
                 self.stop_button.state(["disabled"])
                 self.status.set(value)
         self.root.after(100, self.drain_events)

@@ -15,6 +15,7 @@ import re
 import smtplib
 import socket
 import ssl
+from uuid import uuid4
 
 from . import state
 from .checker import Result, check_document
@@ -132,16 +133,14 @@ def docx_attachments(message):
             yield part
 
 
-def check_attachment(attachments, templates):
-    if not attachments:
+def check_attachment(subject, names, data, templates):
+    if not names:
         return Result(False, None, "В письме нет вложения DOCX.")
-    if len(attachments) != 1:
+    if len(names) != 1:
         return Result(False, None, "В письме несколько вложений DOCX.")
-    attachment = attachments[0]
-    data = attachment.get_payload(decode=True)
-    if not data or attachment.defects:
+    if not data:
         return Result(False, None, "Вложение DOCX пустое или повреждено при передаче.")
-    return check_document(data, templates)
+    return check_document(data, templates, subject=subject)
 
 
 def inspect_message(raw, templates, *, own_sender=None):
@@ -163,7 +162,12 @@ def inspect_message(raw, templates, *, own_sender=None):
         else:
             attachments = list(docx_attachments(message))
             names = tuple(part.get_filename() or "Без имени" for part in attachments)
-            result = check_attachment(attachments, templates)
+            data = None
+            if len(attachments) == 1:
+                data = attachments[0].get_payload(decode=True)
+                if attachments[0].defects:
+                    data = None
+            result = check_attachment(subject, names, data, templates)
     except (ValueError, TypeError, AttributeError, IndexError, RecursionError):
         result = invalid
     return MailInspection(subject, sender, date, names, result)
@@ -183,6 +187,10 @@ def report_message(settings, mailbox, validity, items):
     message["Subject"] = f"Штрафы — проверено {len(items)}, требуют проверки {review}"
     message["Date"] = formatdate(items[0]["created_at"], localtime=False)
     key = [mailbox, validity, smtp.sender, smtp.recipient, [row["uid"] for row in items]]
+    # A deliberate recheck of the same UIDs is a new report. SMTP retries keep that ID.
+    rechecks = sorted({row["recheck_id"] for row in items if row["recheck_id"]})
+    if rechecks:
+        key.append(rechecks)
     identifier = sha256(json.dumps(key).encode()).hexdigest()[:40]
     message["Message-ID"] = f"<fines-report-{identifier}@{smtp.sender.rsplit('@', 1)[1]}>"
     message[LOOP_HEADER] = "1"
@@ -191,6 +199,8 @@ def report_message(settings, mailbox, validity, items):
         f"Соответствуют шаблону — {passed} · Требуют проверки — {review}",
         "",
     ]
+    if rechecks:
+        lines.insert(0, "Повторная проверка папки")
     for row in sorted(items, key=lambda item: item["status"] == "ok"):
         ok = row["status"] == "ok"
         lines.append(report_entry(row["subject"], ok))
@@ -255,7 +265,27 @@ def initial_boundary(client):
     return max(numbers(data), default=0)
 
 
-def scan(client, db, settings, templates):
+def check_uid(client, uid, settings, templates):
+    limit = settings.max_mail_bytes
+    size = fetch_size(client, uid)
+    oversized = size is not None and size > limit
+    raw = None if oversized else fetch_body(client, uid, limit)
+    if not oversized and raw is None:
+        if still_present(client, uid):
+            raise ImapFailure("Чтение письма: сервер не вернул тело найденного письма.")
+        return state.CheckedMail(uid, "gone")
+    if oversized or len(raw) > limit:
+        result = Result(False, None, "Лимит размера входящего письма превышен.")
+        return state.CheckedMail(uid, "review", "Письмо превышает лимит размера", result=result)
+    inspected = inspect_message(raw, templates, own_sender=settings.smtp.sender)
+    if inspected.result is None:
+        return state.CheckedMail(uid, "ignored")
+    documents = " ".join(", ".join(inspected.docx_names).split())[:500]
+    status = "ok" if inspected.result.ok else "review"
+    return state.CheckedMail(uid, status, inspected.subject, documents, inspected.result)
+
+
+def scan(client, db, settings, templates, *, recheck_id=None):
     imap, smtp = settings.imap, settings.smtp
     imap_request(
         "Вход в ящик (LOGIN)", client.login, imap_quote(imap.username), imap.password,
@@ -269,49 +299,43 @@ def scan(client, db, settings, templates):
     validity = generations[0]
     mailbox = json.dumps([imap.host.lower(), imap.port, imap.username, imap.folder], ensure_ascii=False)
     last = state.last_uid(db, mailbox, validity)
-    if last is None:
+    if last is None and not recheck_id:
         boundary = initial_boundary(client)
         state.initialize(db, mailbox, validity, boundary)
         LOG.info("Папка «%s» подключена. Архив до UID %s пропущен. Ожидаю новые письма.",
                  imap.folder, boundary)
         return mailbox, validity
-    start = last + 1
+    start = 1 if recheck_id else last + 1
     checked = reviews = 0
-    data = imap_request("Поиск новых писем (SEARCH)", client.uid, "SEARCH", None, "UID", f"{start}:*")
-    for uid in sorted({n for n in numbers(data) if n >= start}):
-        size = fetch_size(client, uid)
-        oversized = size is not None and size > settings.max_mail_bytes
-        raw = None if oversized else fetch_body(client, uid, settings.max_mail_bytes)
-        if not oversized and raw is None:
-            if still_present(client, uid):
-                raise ImapFailure("Чтение письма: сервер не вернул тело найденного письма.")
-            state.record(db, mailbox, validity, uid, "gone")
-            continue
-        documents = ""
-        if oversized or len(raw) > settings.max_mail_bytes:
-            subject = "Письмо превышает лимит размера"
-            result = Result(False, None, "Лимит размера входящего письма превышен.")
+    stage = "Поиск всех писем (SEARCH)" if recheck_id else "Поиск новых писем (SEARCH)"
+    data = imap_request(stage, client.uid, "SEARCH", None, "UID", f"{start}:*")
+    uids = sorted({n for n in numbers(data) if n >= start})
+    batch = []
+    if recheck_id:
+        LOG.info("Папка «%s». Найдено писем для перепроверки — %s.", imap.folder, len(uids))
+    for index, uid in enumerate(uids, 1):
+        item = check_uid(client, uid, settings, templates)
+        if recheck_id:
+            batch.append(item)
+            if index % 25 == 0:
+                LOG.info("Перепроверка папки «%s» — %s из %s.", imap.folder, index, len(uids))
         else:
-            inspected = inspect_message(raw, templates, own_sender=smtp.sender)
-            subject, result = inspected.subject, inspected.result
-            documents = " ".join(", ".join(inspected.docx_names).split())[:500]
-        if result is None:
-            state.record(db, mailbox, validity, uid, "ignored")
-            continue
-        status = "ok" if result.ok else "review"
-        state.record(db, mailbox, validity, uid, status, subject=subject, documents=documents,
-                     result=result, smtp=smtp)
-        checked += 1
-        reviews += not result.ok
+            state.record(db, mailbox, validity, smtp, [item])
+        if item.result is not None:
+            checked += 1
+            reviews += not item.result.ok
 
-    LOG.info("Папка «%s». Проверено новых писем — %s, требуют проверки — %s.", imap.folder, checked, reviews)
+    if recheck_id:
+        state.record(db, mailbox, validity, smtp, batch, recheck_id=recheck_id)
+    LOG.info("Папка «%s». Проверено писем — %s, требуют проверки — %s.", imap.folder, checked, reviews)
 
     if reviews and not can_mark:
         LOG.warning("Папка IMAP не поддерживает метку %s. Статусы сохранены в SQLite.", MARK)
     if can_mark:
-        for uid in state.marks(db, mailbox, validity):
+        for uid, mark in state.marks(db, mailbox, validity, recheck_id):
+            operation = "+FLAGS.SILENT" if mark > 0 else "-FLAGS.SILENT"
             imap_request(
-                "Запись метки (STORE)", client.uid, "STORE", str(uid), "+FLAGS.SILENT", f"({MARK})"
+                "Запись метки (STORE)", client.uid, "STORE", str(uid), operation, f"({MARK})"
             )
             state.marked(db, mailbox, validity, uid)
     return mailbox, validity
@@ -383,8 +407,9 @@ def submit(smtp, timeout, payload, sender, recipient):
                 client.close()
 
 
-def cycle(db, settings, templates):
+def cycle(db, settings, templates, *, recheck_all=False):
     imap = settings.imap
+    recheck_id = uuid4().hex if recheck_all else None
     client = None
     try:
         context = ssl.create_default_context()
@@ -402,7 +427,7 @@ def cycle(db, settings, templates):
                 "Подключение", "проверьте адрес и порт IMAP с TLS", imaplib.IMAP4_SSL,
                 imap.host, imap.port, ssl_context=context, timeout=settings.timeout_seconds,
             )
-        mailbox, validity = scan(client, db, settings, templates)
+        mailbox, validity = scan(client, db, settings, templates, recheck_id=recheck_id)
     except ImapFailure as exc:
         LOG.error("Ошибка IMAP. %s", exc)
         return False
@@ -418,7 +443,7 @@ def cycle(db, settings, templates):
         payload = report_message(settings, mailbox, validity, items)
         submit(settings.smtp, settings.timeout_seconds, payload, settings.smtp.sender, settings.smtp.recipient)
 
-    delivery = state.deliver_report(db, mailbox, validity, settings.smtp, send)
+    delivery = state.deliver_report(db, mailbox, validity, settings.smtp, send, recheck_id=recheck_id)
     if delivery:
         count, error = delivery
         if error is not None:

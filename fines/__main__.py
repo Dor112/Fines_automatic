@@ -9,7 +9,7 @@ import time
 
 from . import settings, state
 from .checker import KINDS, compile_references, load_references
-from .local import document_report, mail_report
+from .local import MAIL_FILETYPE, document_report, mail_report
 from .mail import cycle
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -41,7 +41,7 @@ def choose_file(command, *, title, filetype):
 
 def check_local_mail(path, template_path):
     if path is None:
-        path = choose_file("check-mail", title="Выберите скачанное письмо", filetype=("Письма EML", "*.eml"))
+        path = choose_file("check-mail", title="Выберите скачанное письмо", filetype=MAIL_FILETYPE)
     if path is None:
         print("Выбор письма отменён.")
         return 0
@@ -69,8 +69,8 @@ def main(argv=None):
     check.add_argument("document", nargs="?", type=Path, help="Путь к DOCX. Без пути откроется окно выбора.")
     check.add_argument("--templates", type=Path, default=PROJECT / "templates.json")
 
-    check_mail = commands.add_parser("check-mail", help="Выбрать и проверить скачанное письмо EML.")
-    check_mail.add_argument("email", nargs="?", type=Path, help="Путь к EML. Без пути откроется окно выбора.")
+    check_mail = commands.add_parser("check-mail", help="Выбрать и проверить скачанное письмо EML или MSG.")
+    check_mail.add_argument("email", nargs="?", type=Path, help="Путь к EML или MSG. Без пути откроется окно выбора.")
     check_mail.add_argument("--templates", type=Path, default=PROJECT / "templates.json")
 
     gui = commands.add_parser("gui", help="Открыть окно управления.")
