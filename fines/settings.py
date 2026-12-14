@@ -6,6 +6,7 @@ from email.headerregistry import Address
 from pathlib import Path
 import os
 import re
+import sys
 import tomllib
 
 DEFAULT_MAX_MAIL_BYTES = 15 * 1024 * 1024
@@ -100,6 +101,14 @@ def address(data, key):
     return result.addr_spec
 
 
+def template_path(config_path, service):
+    name = word(service, "templates", "templates.json")
+    external = config_path.parent / name
+    if getattr(sys, "frozen", False) and name == "templates.json" and not external.exists():
+        return Path(__file__).resolve().parent.parent / "templates.json"
+    return external
+
+
 def load(path):
     with path.open("rb") as file:
         data = tomllib.load(file)
@@ -135,7 +144,7 @@ def from_mapping(path, data, environ, *, require_passwords=True):
             smtp_ca_file or None,
         ),
         path.parent / word(service, "database", "state/fines.sqlite3"),
-        path.parent / word(service, "templates", "templates.json"),
+        template_path(path, service),
         number(service, "poll_seconds", 60, 1, 86400),
         number(service, "timeout_seconds", 30, 1, 300),
         number(service, "max_mail_bytes", DEFAULT_MAX_MAIL_BYTES, 1024, 50 * 1024 * 1024),

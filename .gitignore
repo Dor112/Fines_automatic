@@ -4,3 +4,6 @@
 /state/
 __pycache__/
 *.py[cod]
+/build/
+/dist/
+/.superdesign/
