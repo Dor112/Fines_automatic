@@ -61,6 +61,9 @@ def children(node):
     for child in node:
         if child.tag in IGNORED:
             continue
+        # Word can emit an empty table-property override before the row's cells.
+        if node.tag == W + "tr" and child.tag == W + "tblPrEx" and not len(child):
+            continue
         if child.tag in WRAPPERS:
             yield from children(child)
         elif child.tag == MC + "AlternateContent":

@@ -14,12 +14,12 @@ from zipfile import ZipFile
 
 from fines import __main__ as cli
 from fines import mail, settings, state
-from fines.checker import check_document
+from fines.checker import check_document, load_references
 from fines.docx import read_docx
 from fines.settings import ImapSettings, Settings, SmtpSettings
 
 
-def document(variable, fixed="фиксированная часть", yellow=False, table=""):
+def document(variable, fixed="фиксированная часть", yellow=False, table="", *, numbering_start=None):
     xml = f"""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
     <w:body><w:p>
     <w:r><w:t>Банк </w:t></w:r>
@@ -34,6 +34,16 @@ def document(variable, fixed="фиксированная часть", yellow=Fal
     with ZipFile(buffer, "w") as archive:
         archive.writestr("[Content_Types].xml", types)
         archive.writestr("word/document.xml", xml)
+        if numbering_start is not None:
+            archive.writestr("word/_rels/document.xml.rels", """<Relationships>
+                <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
+                              Target="numbering.xml"/></Relationships>""")
+            archive.writestr("word/numbering.xml", f"""<w:numbering
+                xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0">
+                <w:start w:val="{numbering_start}"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>
+                </w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+                </w:numbering>""")
     return buffer.getvalue()
 
 
@@ -358,6 +368,55 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn("исправленная часть", changed.reason)
         self.assertFalse(check_document(document(""), self.references).ok)
         self.assertFalse(check_document(b"not a Word file", self.references).ok)
+
+    def test_mcc_address_keeps_all_three_values_and_checks_table_structure(self):
+        def address(lines, *, masked=False, properties=""):
+            mark = '<w:rPr><w:highlight w:val="yellow"/></w:rPr>' if masked else ""
+            paragraphs = "".join(f"<w:p><w:r>{mark}<w:t>{line}</w:t></w:r></w:p>" for line in lines)
+            table = (f"<w:tbl><w:tr>{properties}<w:tc><w:p/></w:tc>"
+                     f"<w:tc>{paragraphs}</w:tc></w:tr></w:tbl>")
+            return document("Банк", table=table)
+
+        lines = ("Банк", "Город", "Улица")
+        reference = read_docx(address(lines, masked=True), masks=True)
+        templates = {"opkc-mcc": reference}
+        joined = ("Банк", "Город</w:t><w:br/><w:t>Улица")
+        self.assertTrue(check_document(address(lines), templates).ok)
+        for properties in ("", "<w:tblPrEx/>"):
+            self.assertTrue(check_document(address(joined, properties=properties), templates).ok)
+        for invalid in (lines[:2], ("Банк", "Город</w:t><w:br/><w:t> "),
+                        ("Банк", " </w:t><w:br/><w:t>Улица"), ("Банк", "А\nБ\nВ")):
+            self.assertFalse(check_document(address(invalid), templates).ok)
+        self.assertFalse(check_document(address(joined), {"opkc-sp": reference}).ok)
+        self.assertFalse(check_document(address(lines, properties="<w:unexpected/>"), templates).ok)
+
+    def test_mcc_decisions_keep_numbering_words_and_punctuation(self):
+        templates = load_references(Path(__file__).resolve().parents[1] / "templates.json")
+        first, second = [entry.value[0] for entry in templates["opkc-mcc"]
+                         if entry.place in ("Основной текст / абзац 6 / фрагмент 1",
+                                            "Основной текст / абзац 7 / фрагмент 1")]
+
+        def decisions(one, two, start=None):
+            props = '<w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr>' if start is not None else ""
+            body = "".join(f"<w:p>{props}<w:r><w:t>{text}</w:t></w:r></w:p>" for text in (one, two))
+            return document("Банк", table=body, numbering_start=start)
+
+        reference = read_docx(decisions(first, second), masks=True)
+        templates = {"opkc-mcc": reference}
+        partial = first.replace("вознаграждений, по ставке", "вознаграждений по ставке")
+        revised = partial.replace("ТСП в следующем размере", "ТСП, в следующем размере")
+        self.assertNotEqual(first, partial)
+        self.assertNotEqual(partial, revised)
+        for text in (first, revised):
+            self.assertTrue(check_document(decisions(text, second), templates).ok)
+            auto = decisions(text[2:], second[3:], start=1)
+            self.assertTrue(check_document(auto, templates).ok)
+        for invalid in (partial, first.replace("ТСП в следующем", "ТСП, в следующем"),
+                        revised.replace("5.5.2", "5.5.3"), revised.rstrip(":")):
+            self.assertFalse(check_document(decisions(invalid, second), templates).ok)
+        self.assertFalse(check_document(decisions(revised[2:], second[3:], start=2), templates).ok)
+        self.assertFalse(check_document(decisions(revised[2:], second[3:]), templates).ok)
+        self.assertFalse(check_document(decisions(revised, second), {"opkc-sp": reference}).ok)
 
     def test_payment_tables_allow_one_or_two_valid_data_rows(self):
         cases = (

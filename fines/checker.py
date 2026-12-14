@@ -1,5 +1,4 @@
 """Compile highlighted references and compare every fixed part of a notice."""
-import ssl
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -199,6 +198,61 @@ def align_repeated_rows(reference, actual_rows):
     return aligned
 
 
+def align_mcc_address(reference, actual):
+    """Match three masked address lines when Word joined the last two with a line break."""
+    cell = "Основной текст / таблица 1 / строка 1 / ячейка 2"
+    fields = [Entry(f"{cell} / абзац {n} / фрагмент 1", "текст", (None,)) for n in (1, 2, 3)]
+    expected = [e for e in reference if e.place.startswith(cell + " / ")]
+    received = [e for e in actual if e.place.startswith(cell + " / ")]
+    if expected != fields or len(received) != 2:
+        return reference
+    # The standard mask matcher requires a non-empty value on each side of the break.
+    start = reference.index(fields[1])
+    joined = Entry(fields[1].place, "текст", (None, "\n", None))
+    return reference[:start] + [joined] + reference[start + 2:]
+
+
+def mbv_variant(fixed):
+    """Both punctuation differences belong to a single version of the first decision."""
+    first = "рассчитанных межбанковских вознаграждений, по ставке,"
+    last = "выполненных в вышеуказанном ТСП в следующем размере:"
+    if (not fixed.startswith("1. Применить ставку межбанковского вознаграждения,")
+            or fixed.count(first) != 1 or not fixed.endswith(last)):
+        return None
+    body = fixed.removesuffix(last).replace(first, "рассчитанных межбанковских вознаграждений по ставке,")
+    return body + "выполненных в вышеуказанном ТСП, в следующем размере:"
+
+
+def align_mcc_decisions(reference, actual):
+    """Compare Word list labels with the printed numbers in the MCC template."""
+    expected = {e.place: e for e in reference}
+    aligned = []
+    for entry in actual:
+        if entry.kind != "текст" or not entry.place.startswith("Основной текст / абзац "):
+            aligned.append(entry)
+            continue
+        text = entry.value[0]
+        if aligned and aligned[-1].kind == "нумерация":
+            marker = aligned[-1]
+            paragraph = marker.place.removesuffix(" / фрагмент 1")
+            target = expected.get(marker.place)
+            label = marker.value.removeprefix("0/decimal/")
+            if (marker.value in ("0/decimal/1.", "0/decimal/2.")
+                    and entry.place == paragraph + " / фрагмент 2"
+                    and target and target.kind == "текст" and None not in target.value
+                    and target.value[0].startswith(label + " ")):
+                text = label + " " + text.removeprefix(" ")
+                entry = Entry(marker.place, "текст", (text,))
+                aligned.pop()
+
+        original = expected.get(entry.place)
+        if (original and original.kind == "текст" and None not in original.value
+                and text == mbv_variant(original.value[0])):
+            entry = original
+        aligned.append(entry)
+    return aligned
+
+
 def difference(expected, actual):
     for reference, received in zip(expected, actual):
         if (reference.place, reference.kind) != (received.place, received.kind):
@@ -238,10 +292,14 @@ def check_document(data, templates):
         return Result(False, None, str(exc))
 
     actual_rows = row_positions(actual)
-    differences = {
-        name: difference(align_repeated_rows(normalize_vertical_merges(reference), actual_rows), actual)
-        for name, reference in templates.items()
-    }
+    differences = {}
+    for name, template in templates.items():
+        reference = align_repeated_rows(normalize_vertical_merges(template), actual_rows)
+        received = actual
+        if name == "opkc-mcc":
+            reference = align_mcc_address(reference, actual)
+            received = align_mcc_decisions(reference, actual)
+        differences[name] = difference(reference, received)
     matches = [name for name, reason in differences.items() if not reason]
     if len(matches) == 1:
         return Result(True, KINDS[matches[0]], "Постоянный текст и структура совпадают с эталоном.")
