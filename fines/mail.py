@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import smtplib
+import socket
 import ssl
 
 from . import state
@@ -22,6 +23,19 @@ LOG = logging.getLogger(__name__)
 MARK = "FinesNeedsReview"
 LOOP_HEADER = "X-Fines-Automation"
 DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+IMAP_ERRORS = (imaplib.IMAP4.error, OSError, ValueError)
+IMAP_REPLIES = {
+    "AUTHENTICATIONFAILED": "сервер отклонил вход. Проверьте формат логина, пароль и разрешение на вход по IMAP",
+    "AUTHORIZATIONFAILED": "учётной записи не разрешён доступ к ящику",
+    "PRIVACYREQUIRED": "сервер требует дополнительной защиты подключения",
+    "NONEXISTENT": "папка не найдена. Проверьте её имя или попробуйте INBOX для входящих",
+    "NOPERM": "у учётной записи нет прав на эту операцию",
+    "UNAVAILABLE": "сервер или папка временно недоступны",
+}
+
+
+class ImapFailure(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -48,10 +62,48 @@ def mailbox_name(name):
     return imap_quote(wire)
 
 
-def check_imap(reply, operation):
-    status, data = reply
+def imap_reply_reason(response):
+    # Show only recognised protocol codes. An echoed command may contain a password.
+    for code in re.findall(r"\[([A-Z][A-Z0-9-]*)\b", str(response).upper()):
+        if code in IMAP_REPLIES:
+            return IMAP_REPLIES[code]
+    return None
+
+
+def imap_exception_reason(exc, fallback):
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "проверка сертификата TLS не прошла. Уточните имя сервера и доверенный сертификат"
+    if isinstance(exc, ssl.SSLError):
+        return "сбой TLS. Проверьте адрес и порт IMAP с TLS"
+    if isinstance(exc, socket.gaierror):
+        return "не удалось определить адрес сервера. Проверьте его имя и доступ к корпоративной сети"
+    if isinstance(exc, TimeoutError):
+        return "сервер не ответил вовремя. Проверьте порт и доступ к корпоративной сети"
+    if isinstance(exc, ConnectionRefusedError):
+        return "сервер отклонил соединение. Проверьте адрес и порт"
+    if isinstance(exc, UnicodeError):
+        return "не удалось закодировать параметры команды IMAP"
+    if isinstance(exc, imaplib.IMAP4.abort):
+        return imap_reply_reason(exc) or "сервер оборвал соединение или вернул неожиданный ответ"
+    if isinstance(exc, OSError):
+        return "сбой сетевого соединения"
+    return imap_reply_reason(exc) or fallback
+
+
+def imap_call(stage, fallback, command, *args, **kwargs):
+    try:
+        return command(*args, **kwargs)
+    except imaplib.IMAP4.readonly:
+        raise
+    except IMAP_ERRORS as exc:
+        raise ImapFailure(f"{stage}: {imap_exception_reason(exc, fallback)}.") from None
+
+
+def imap_request(stage, command, *args, fallback="сервер отклонил команду", **kwargs):
+    status, data = imap_call(stage, fallback, command, *args, **kwargs)
     if status != "OK":
-        raise imaplib.IMAP4.error(operation)
+        reason = imap_reply_reason(data) or fallback
+        raise ImapFailure(f"{stage}: {reason}.")
     return data
 
 
@@ -144,7 +196,7 @@ def notice(settings, mailbox, validity, uid, subject, result, original):
 
 
 def fetch_size(client, uid):
-    data = check_imap(client.uid("FETCH", str(uid), "(RFC822.SIZE)"), "FETCH размера")
+    data = imap_request("Чтение размера письма (FETCH)", client.uid, "FETCH", str(uid), "(RFC822.SIZE)")
     for line in data or ():
         if isinstance(line, bytes):
             match = re.search(rb"\bRFC822\.SIZE\s+(\d+)\b", line, re.I)
@@ -154,7 +206,9 @@ def fetch_size(client, uid):
 
 
 def fetch_body(client, uid, limit):
-    data = check_imap(client.uid("FETCH", str(uid), f"(BODY.PEEK[]<0.{limit + 1}>)"), "FETCH письма")
+    data = imap_request(
+        "Чтение письма (FETCH)", client.uid, "FETCH", str(uid), f"(BODY.PEEK[]<0.{limit + 1}>)"
+    )
     for item in data or ():
         if isinstance(item, tuple) and isinstance(item[1], bytes):
             if re.search(rb"\bBODY\[\](?:<0>)?\s+\{\d+\}", item[0], re.I):
@@ -163,15 +217,16 @@ def fetch_body(client, uid, limit):
 
 
 def still_present(client, uid):
-    data = check_imap(client.uid("SEARCH", None, "UID", str(uid)), "SEARCH письма")
+    data = imap_request("Поиск письма (SEARCH)", client.uid, "SEARCH", None, "UID", str(uid))
     return uid in numbers(data)
 
 
 def open_folder(client, folder):
+    hint = "проверьте имя папки и права доступа. Для папки «Входящие» укажите INBOX"
     try:
-        check_imap(client.select(folder), "SELECT папки")
+        imap_request("Открытие папки (SELECT)", client.select, folder, fallback=hint)
     except imaplib.IMAP4.readonly:
-        check_imap(client.select(folder, readonly=True), "EXAMINE папки")
+        imap_request("Открытие папки для чтения (EXAMINE)", client.select, folder, readonly=True, fallback=hint)
         return False
     _, flags = client.response("PERMANENTFLAGS")
     joined = b" ".join(item for item in flags or () if isinstance(item, bytes))
@@ -181,23 +236,26 @@ def open_folder(client, folder):
 
 def scan(client, db, settings, templates):
     imap, smtp = settings.imap, settings.smtp
-    client.login(imap_quote(imap.username), imap.password)
+    imap_request(
+        "Вход в ящик (LOGIN)", client.login, imap_quote(imap.username), imap.password,
+        fallback="сервер отклонил вход. Проверьте формат логина, пароль и разрешение на вход по IMAP",
+    )
     can_mark = open_folder(client, mailbox_name(imap.folder))
     _, raw_validity = client.response("UIDVALIDITY")
     generations = numbers(raw_validity)
     if len(generations) != 1 or generations[0] < 1:
-        raise imaplib.IMAP4.error("Сервер не указал UIDVALIDITY.")
+        raise ImapFailure("Открытие папки: сервер не указал UIDVALIDITY.")
     validity = generations[0]
     mailbox = json.dumps([imap.host.lower(), imap.port, imap.username, imap.folder], ensure_ascii=False)
     start = state.last_uid(db, mailbox, validity) + 1
-    data = check_imap(client.uid("SEARCH", None, "UID", f"{start}:*"), "SEARCH новых писем")
+    data = imap_request("Поиск новых писем (SEARCH)", client.uid, "SEARCH", None, "UID", f"{start}:*")
     for uid in sorted({n for n in numbers(data) if n >= start}):
         size = fetch_size(client, uid)
         oversized = size is not None and size > settings.max_mail_bytes
         raw = None if oversized else fetch_body(client, uid, settings.max_mail_bytes)
         if not oversized and raw is None:
             if still_present(client, uid):
-                raise imaplib.IMAP4.error("Сервер не вернул тело найденного письма.")
+                raise ImapFailure("Чтение письма: сервер не вернул тело найденного письма.")
             state.record(db, mailbox, validity, uid, "gone")
             continue
         if oversized or len(raw) > settings.max_mail_bytes:
@@ -220,7 +278,9 @@ def scan(client, db, settings, templates):
         LOG.warning("Папка IMAP не поддерживает метку %s. Статусы сохранены в SQLite.", MARK)
     if can_mark:
         for uid in pending:
-            check_imap(client.uid("STORE", str(uid), "+FLAGS.SILENT", f"({MARK})"), "STORE метки")
+            imap_request(
+                "Запись метки (STORE)", client.uid, "STORE", str(uid), "+FLAGS.SILENT", f"({MARK})"
+            )
             state.marked(db, mailbox, validity, uid)
 
 
@@ -246,12 +306,16 @@ def cycle(db, settings, templates):
     ok = True
     client = None
     try:
-        client = imaplib.IMAP4_SSL(
+        client = imap_call(
+            "Подключение", "проверьте адрес и порт IMAP с TLS", imaplib.IMAP4_SSL,
             imap.host, imap.port, ssl_context=ssl.create_default_context(), timeout=settings.timeout_seconds,
         )
         scan(client, db, settings, templates)
-    except (imaplib.IMAP4.error, OSError, UnicodeError, ValueError) as exc:
-        LOG.error("Опрос IMAP не завершён (%s).", type(exc).__name__)
+    except ImapFailure as exc:
+        LOG.error("Ошибка IMAP. %s", exc)
+        ok = False
+    except IMAP_ERRORS as exc:
+        LOG.error("Ошибка IMAP при обработке папки: %s.", imap_exception_reason(exc, "неожиданный ответ сервера"))
         ok = False
     finally:
         if client is not None:

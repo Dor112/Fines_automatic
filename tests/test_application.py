@@ -5,6 +5,7 @@ from email.parser import BytesParser
 from io import BytesIO, StringIO
 from pathlib import Path
 import smtplib
+import ssl
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -101,6 +102,34 @@ class FakeImap:
 class ApplicationTests(unittest.TestCase):
     def setUp(self):
         self.references = {"opkc-mcc": read_docx(document("Образец", yellow=True), masks=True)}
+
+    def test_imap_error_journal_identifies_step_without_echoing_secrets(self):
+        server = FakeImap({})
+        password = "do-not-log-this-password"
+        cases = (
+            (patch.object(mail.imaplib, "IMAP4_SSL", side_effect=ssl.SSLError("wrong version")),
+             "Подключение: сбой TLS"),
+            (patch.object(server, "login", side_effect=mail.imaplib.IMAP4.error(f"[AUTHENTICATIONFAILED] {password}")),
+             "Вход в ящик (LOGIN): сервер отклонил вход"),
+            (patch.object(server, "select", return_value=("NO", [b"[NONEXISTENT] missing"])),
+             "Открытие папки (SELECT): папка не найдена"),
+            (patch.object(server, "uid", return_value=("BAD", [b"unexpected command response"])),
+             "Поиск новых писем (SEARCH): сервер отклонил команду"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            config = Settings(
+                ImapSettings("imap.example.test", 993, "fines@example.test", password, "Штрафы"),
+                SmtpSettings("smtp.example.test", 465, "ssl", "", "", "bot@example.test", "team@example.test"),
+                path / "fines.sqlite3", path / "templates.json", 60, 10, 1_000_000,
+            )
+            with state.open_db(config.database) as db, patch.object(mail.imaplib, "IMAP4_SSL", return_value=server):
+                for scenario, message in cases:
+                    with self.subTest(message=message), scenario, self.assertLogs("fines.mail", level="ERROR") as logs:
+                        self.assertFalse(mail.cycle(db, config, self.references))
+                    logged = "\n".join(logs.output)
+                    self.assertIn(message, logged)
+                    self.assertNotIn(password, logged)
 
     def test_compare_according_to_reference(self):
         good = check_document(document("Другое наименование"), self.references)
