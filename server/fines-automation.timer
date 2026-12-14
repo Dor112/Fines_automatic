@@ -1,0 +1,11 @@
+[Unit]
+Description=Scheduled fines mailbox checks
+
+[Timer]
+OnCalendar=@CALENDAR@
+Persistent=true
+AccuracySec=1s
+Unit=fines-automation.service
+
+[Install]
+WantedBy=timers.target

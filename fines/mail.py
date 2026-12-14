@@ -1,7 +1,7 @@
 """Read new fines from one IMAP folder and send a consolidated SMTP report."""
 
 import base64
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from email import policy
 from email.message import EmailMessage
@@ -285,12 +285,16 @@ def check_uid(client, uid, settings, templates):
     return state.CheckedMail(uid, status, inspected.subject, documents, inspected.result)
 
 
-def scan(client, db, settings, templates, *, recheck_id=None):
-    imap, smtp = settings.imap, settings.smtp
+def imap_login(client, imap):
     imap_request(
         "Вход в ящик (LOGIN)", client.login, imap_quote(imap.username), imap.password,
         fallback="сервер отклонил вход. Проверьте формат логина, пароль и разрешение на вход по IMAP",
     )
+
+
+def scan(client, db, settings, templates, *, recheck_id=None):
+    imap, smtp = settings.imap, settings.smtp
+    imap_login(client, imap)
     can_mark = open_folder(client, mailbox_name(imap.folder))
     _, raw_validity = client.response("UIDVALIDITY")
     generations = numbers(raw_validity)
@@ -376,7 +380,8 @@ def smtp_error_reason(exc):
     return "сбой сетевого соединения"
 
 
-def submit(smtp, timeout, payload, sender, recipient):
+@contextmanager
+def smtp_session(smtp, timeout):
     context = ssl.create_default_context()
     if smtp.ca_file is not None:
         try:
@@ -397,8 +402,10 @@ def submit(smtp, timeout, payload, sender, recipient):
         if smtp.username:
             stage = "Вход в SMTP (AUTH)"
             client.login(smtp.username, smtp.password)
-        stage = "Отправка сообщения"
-        client.sendmail(sender, [recipient], payload)
+        stage = "Обмен с SMTP"
+        yield client
+    except SmtpFailure:
+        raise
     except (OSError, UnicodeError) as exc:
         raise SmtpFailure(f"{stage}: {smtp_error_reason(exc)}") from None
     finally:
@@ -407,9 +414,17 @@ def submit(smtp, timeout, payload, sender, recipient):
                 client.close()
 
 
-def cycle(db, settings, templates, *, recheck_all=False):
+def submit(smtp, timeout, payload, sender, recipient):
+    with smtp_session(smtp, timeout) as client:
+        try:
+            client.sendmail(sender, [recipient], payload)
+        except (OSError, UnicodeError) as exc:
+            raise SmtpFailure(f"Отправка сообщения: {smtp_error_reason(exc)}") from None
+
+
+@contextmanager
+def imap_session(settings):
     imap = settings.imap
-    recheck_id = uuid4().hex if recheck_all else None
     client = None
     try:
         context = ssl.create_default_context()
@@ -427,17 +442,24 @@ def cycle(db, settings, templates, *, recheck_all=False):
                 "Подключение", "проверьте адрес и порт IMAP с TLS", imaplib.IMAP4_SSL,
                 imap.host, imap.port, ssl_context=context, timeout=settings.timeout_seconds,
             )
-        mailbox, validity = scan(client, db, settings, templates, recheck_id=recheck_id)
+        yield client
+    finally:
+        if client is not None:
+            with suppress(imaplib.IMAP4.error, OSError):
+                client.logout()
+
+
+def cycle(db, settings, templates, *, recheck_all=False):
+    recheck_id = uuid4().hex if recheck_all else None
+    try:
+        with imap_session(settings) as client:
+            mailbox, validity = scan(client, db, settings, templates, recheck_id=recheck_id)
     except ImapFailure as exc:
         LOG.error("Ошибка IMAP. %s", exc)
         return False
     except IMAP_ERRORS as exc:
         LOG.error("Ошибка IMAP при обработке папки: %s.", imap_exception_reason(exc, "неожиданный ответ сервера"))
         return False
-    finally:
-        if client is not None:
-            with suppress(imaplib.IMAP4.error, OSError):
-                client.logout()
 
     def send(items):
         payload = report_message(settings, mailbox, validity, items)

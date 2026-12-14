@@ -1,0 +1,21 @@
+[imap]
+host = "webmail.nspk.ru"
+port = 993
+tls = "ssl"
+username = ""
+folder = "Штрафы"
+
+[smtp]
+host = "edge.nspk.ru"
+port = 25
+tls = "starttls"
+username = ""
+sender = ""
+recipient = ""
+ca_file = ""
+
+[service]
+templates = "/opt/fines-automation/templates.json"
+database = "/var/lib/fines-automation/fines.sqlite3"
+timeout_seconds = 30
+max_mail_bytes = 15728640
