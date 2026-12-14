@@ -9,6 +9,8 @@ import re
 import tomllib
 
 DEFAULT_MAX_MAIL_BYTES = 15 * 1024 * 1024
+IMAP_PORTS = {"ssl": 993, "starttls": 143}
+SMTP_PORTS = {"ssl": 465, "starttls": 587}
 
 
 @dataclass(frozen=True)
@@ -18,6 +20,7 @@ class ImapSettings:
     username: str
     password: str
     folder: str
+    tls: str = "ssl"
 
 
 @dataclass(frozen=True)
@@ -97,20 +100,23 @@ def from_mapping(path, data, environ, *, require_passwords=True):
     imap = section(data, "imap")
     smtp = section(data, "smtp")
     service = section(data, "service")
-    tls = word(smtp, "tls", "ssl")
-    if tls not in {"ssl", "starttls"}:
+    imap_tls = word(imap, "tls", "ssl")
+    smtp_tls = word(smtp, "tls", "ssl")
+    if imap_tls not in IMAP_PORTS:
+        raise ValueError("Параметр IMAP tls принимает ssl или starttls.")
+    if smtp_tls not in SMTP_PORTS:
         raise ValueError("Параметр SMTP tls принимает ssl или starttls.")
     smtp_user = smtp.get("username", "")
     if smtp_user != "":
         smtp_user = word(smtp, "username")
     return Settings(
         ImapSettings(
-            word(imap, "host"), port(imap, 993), word(imap, "username"),
+            word(imap, "host"), port(imap, IMAP_PORTS[imap_tls]), word(imap, "username"),
             secret(imap, "password_env", "FINES_IMAP_PASSWORD", environ, require_passwords),
-            word(imap, "folder"),
+            word(imap, "folder"), imap_tls,
         ),
         SmtpSettings(
-            word(smtp, "host"), port(smtp, 465 if tls == "ssl" else 587), tls, smtp_user,
+            word(smtp, "host"), port(smtp, SMTP_PORTS[smtp_tls]), smtp_tls, smtp_user,
             secret(smtp, "password_env", "FINES_SMTP_PASSWORD", environ, require_passwords) if smtp_user else "",
             address(smtp, "sender"), address(smtp, "recipient"),
         ),

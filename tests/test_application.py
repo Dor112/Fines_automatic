@@ -12,7 +12,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from fines import __main__ as cli
-from fines import mail, state
+from fines import mail, settings, state
 from fines.checker import check_document
 from fines.docx import read_docx
 from fines.settings import ImapSettings, Settings, SmtpSettings
@@ -130,6 +130,47 @@ class ApplicationTests(unittest.TestCase):
                     logged = "\n".join(logs.output)
                     self.assertIn(message, logged)
                     self.assertNotIn(password, logged)
+
+    def test_imap_starttls_requires_a_verified_connection_before_login(self):
+        server = FakeImap({})
+        phases = []
+        data = {
+            "imap": {"host": "imap.example.test", "username": "fines@example.test", "folder": "INBOX"},
+            "smtp": {"host": "smtp.example.test", "sender": "bot@example.test", "recipient": "team@example.test"},
+        }
+
+        def upgrade(*, ssl_context):
+            phases.append("starttls")
+            self.assertTrue(ssl_context.check_hostname)
+            self.assertEqual(ssl_context.verify_mode, ssl.CERT_REQUIRED)
+            return "OK", [b"TLS established"]
+
+        def login(username, password):
+            phases.append("login")
+            return "OK", []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            passwords = {"FINES_IMAP_PASSWORD": "example-password"}
+            old_config = settings.from_mapping(path, data, passwords)
+            self.assertEqual((old_config.imap.tls, old_config.imap.port), ("ssl", 993))
+            data["imap"]["tls"] = "starttls"
+            config = settings.from_mapping(path, data, passwords)
+            self.assertEqual((config.imap.tls, config.imap.port), ("starttls", 143))
+            with (state.open_db(config.database) as db,
+                  patch.object(mail.imaplib, "IMAP4", return_value=server) as dial,
+                  patch.object(server, "starttls", create=True, side_effect=upgrade) as starttls,
+                  patch.object(server, "login", side_effect=login) as sign_in):
+                self.assertTrue(mail.cycle(db, config, self.references))
+                self.assertEqual(phases, ["starttls", "login"])
+                dial.assert_called_once_with("imap.example.test", 143, timeout=config.timeout_seconds)
+                sign_in.reset_mock()
+                starttls.side_effect = None
+                starttls.return_value = ("NO", [b"TLS unavailable"])
+                with self.assertLogs("fines.mail", level="ERROR") as logs:
+                    self.assertFalse(mail.cycle(db, config, self.references))
+                self.assertIn("Включение TLS (STARTTLS)", "\n".join(logs.output))
+                sign_in.assert_not_called()
 
     def test_compare_according_to_reference(self):
         good = check_document(document("Другое наименование"), self.references)

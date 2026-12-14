@@ -1,6 +1,7 @@
 [imap]
 host = "imap.example.com"
 port = 993
+tls = "ssl"
 username = "fines@example.com"
 password_env = "FINES_IMAP_PASSWORD"
 folder = "Штрафы"

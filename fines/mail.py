@@ -306,10 +306,21 @@ def cycle(db, settings, templates):
     ok = True
     client = None
     try:
-        client = imap_call(
-            "Подключение", "проверьте адрес и порт IMAP с TLS", imaplib.IMAP4_SSL,
-            imap.host, imap.port, ssl_context=ssl.create_default_context(), timeout=settings.timeout_seconds,
-        )
+        context = ssl.create_default_context()
+        if imap.tls == "starttls":
+            client = imap_call(
+                "Подключение", "проверьте адрес и порт IMAP", imaplib.IMAP4,
+                imap.host, imap.port, timeout=settings.timeout_seconds,
+            )
+            imap_request(
+                "Включение TLS (STARTTLS)", client.starttls, ssl_context=context,
+                fallback="сервер не подтвердил STARTTLS. Уточните доступные порт и режим TLS",
+            )
+        else:
+            client = imap_call(
+                "Подключение", "проверьте адрес и порт IMAP с TLS", imaplib.IMAP4_SSL,
+                imap.host, imap.port, ssl_context=context, timeout=settings.timeout_seconds,
+            )
         scan(client, db, settings, templates)
     except ImapFailure as exc:
         LOG.error("Ошибка IMAP. %s", exc)

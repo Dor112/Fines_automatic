@@ -26,7 +26,7 @@ MUTED = "#4d6077"
 BLUE = "#164cc6"
 
 IMAP = (
-    ("host", "Сервер", ""), ("port", "Порт TLS", 993),
+    ("host", "Сервер", ""), ("port", "Порт", 993), ("tls", "Защита", "ssl"),
     ("username", "Логин", ""), ("folder", "Папка", "Штрафы"), ("password", "Пароль", ""),
 )
 SMTP = (
@@ -165,23 +165,24 @@ class Window:
         group.grid(row=0, column=column, sticky="nsew", padx=(0, 8) if column == 0 else (8, 0))
         group.columnconfigure(1, weight=1)
         data = settings.section(self.saved, key)
+        ports = settings.IMAP_PORTS if key == "imap" else settings.SMTP_PORTS
         for row, (name, label, default) in enumerate(specification):
             ttk.Label(group, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=2)
-            if name == "port" and key == "smtp" and data.get("tls") == "starttls":
-                default = 587
+            if name == "port":
+                default = ports.get(data.get("tls"), default)
             variable = tk.StringVar(value="" if name == "password" else data.get(name, default))
             self.values[key, name] = variable
             if name == "tls":
                 entry = ttk.Combobox(group, values=("ssl", "starttls"), textvariable=variable, state="readonly")
-                entry.bind("<<ComboboxSelected>>", self.smtp_port_changed)
+                entry.bind("<<ComboboxSelected>>", lambda _event: self.tls_port_changed(key, ports))
             else:
                 entry = ttk.Entry(group, textvariable=variable, show="*" if name == "password" else "")
             entry.grid(row=row, column=1, sticky="ew", pady=2)
 
-    def smtp_port_changed(self, _event):
-        port = self.values["smtp", "port"]
-        if port.get() in {"", "465", "587"}:
-            port.set(587 if self.values["smtp", "tls"].get() == "starttls" else 465)
+    def tls_port_changed(self, key, ports):
+        port = self.values[key, "port"]
+        if not port.get() or port.get() in {str(value) for value in ports.values()}:
+            port.set(ports[self.values[key, "tls"].get()])
 
     def build_files(self, panel):
         ttk.Label(panel, text="Локальная сверка", style="Section.TLabel").pack(anchor="w")
